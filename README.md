@@ -16,6 +16,7 @@ reconciles the live configuration only after an explicit Apply.
 - Three-tab dashboard: Networks, BIRD configuration and System status. With hash routing and lazy tab loading
 - Per-network and per-community `enabled` flags
 - Automatic community disabling when a community has no enabled networks
+- Online network sources: periodic fetch/sync of prefix lists by URL into `ASN:COMM` with `ADD`/`AS-IS`/`RECREATE` modes, intervals, manual sync, status/log in UI
 - Split generated files: `bird-manager.conf`, `routes.conf`, `core.conf`, `export.conf`
   and per-community/per-peer split files (`routes_<ASN>_<VALUE>.conf`, `export_peer_<name>.conf`)
 - Per-peer BGP export: each session gets the prefixes of its own ASN, with an
@@ -79,9 +80,9 @@ Basic HTML+CSS page with 3 tabs. The goal was minimal size + minimal browser ove
 
 Tabs:
 - `Networks` — lists of networks grouped by `AS:COMMUNITY`, and the BGP peer list, plus the network import form and the
-  add-peer form below them. Both lists start collapsed and lazy-load on first expand.
+  add-peer form below them. Online source management is inside the “Add networks” panel (below a divider). Both lists start collapsed and lazy-load on first expand.
 - `BIRD` — staged configuration, generated-file overview and Apply button.
-- `System` — a live **BIRD peers** block, configuration status, BIRD restart/reconfiguration timestamps, a dedicated rotating-backup list and the audit log.
+- `System` — live BIRD sessions, online source status/log panel, configuration status, BIRD restart/reconfiguration timestamps, a dedicated rotating-backup list and the audit log.
 
 ## Running app & tests
 

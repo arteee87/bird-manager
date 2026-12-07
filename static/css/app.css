@@ -614,6 +614,89 @@ body {
 .cidr-note { margin: 0 0 12px; font-size: 12px; color: #52606d; min-height: 15px; }
 .cidr-actions { display: flex; gap: 8px; justify-content: flex-end; }
 
+/* Online sources section inside "Add networks" panel */
+.sources-divider {
+    border: 0;
+    border-top: 1px solid #d0d7de;
+    margin: 16px 0 12px;
+}
+.sources-header {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 10px;
+}
+.sources-title {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 600;
+}
+.sources-header .btn { margin-left: auto; }
+#sources-body { max-height: 36vh; overflow: auto; }
+.sources-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13px;
+}
+.sources-table th,
+.sources-table td {
+    padding: 6px 8px;
+    border-bottom: 1px solid #eef1f4;
+    text-align: left;
+    vertical-align: middle;
+}
+.sources-table th {
+    background: #f4f6f8;
+    font-weight: 600;
+    position: sticky;
+    top: 0;
+    z-index: 1;
+}
+.sources-table td.mono {
+    font-family: Consolas, Menlo, monospace;
+    font-size: 12px;
+    overflow-wrap: anywhere;
+}
+.sources-table .actions-cell {
+    white-space: nowrap;
+}
+.sources-table .actions-cell .btn { margin-right: 4px; vertical-align: middle; }
+.sources-table .actions-cell .btn:last-child { margin-right: 0; }
+.btn.is-loading,
+.btn:disabled.is-loading {
+    opacity: 0.7;
+    cursor: wait;
+}
+.sources-status-table td.mono { font-family: Consolas, Menlo, monospace; font-size: 12px; overflow-wrap: anywhere; }
+.sources-status-table .delta-pos { color: #16a34a; font-weight: 600; }
+.sources-status-table .delta-neg { color: #dc2626; font-weight: 600; }
+.sources-status-table .delta-zero { color: #6b7280; }
+.sources-status-table .badge { white-space: nowrap; }
+.source-dialog-body .source-field { margin-bottom: 10px; }
+.source-dialog-body .source-field:last-child { margin-bottom: 0; }
+.source-dialog-body .field-label {
+    display: block;
+    font-size: 13px;
+    color: #6b7280;
+    margin-bottom: 4px;
+}
+.source-dialog-body .field-label-inline {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    margin-bottom: 0;
+    color: #1f2933;
+}
+.source-dialog-body .field-input {
+    width: 100%;
+    padding: 6px 8px;
+    font-size: 14px;
+    border: 1px solid #d0d7de;
+    border-radius: 4px;
+    background: #ffffff;
+    box-sizing: border-box;
+}
+
 /* Chunked bulk import: no way out but the explicit abort button. */
 .bulk-dialog {
     width: min(420px, calc(100vw - 48px));

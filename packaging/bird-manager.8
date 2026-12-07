@@ -8,9 +8,9 @@ bird-manager \- Web dashboard for BIRD configuration management
 .B /etc/bird-manager/.env
 .SH DESCRIPTION
 .B bird-manager
-is a web application for managing BIRD networks, ASN:COMM communities and
-BGP peers. SQLite is the only and enforced data source for the BIRD daemon. The application is a plain WSGI
-application served by
+is a web application for managing BIRD networks, ASN:COMM communities, BGP peers
+and online network sources. SQLite is the only and enforced data source for the
+BIRD daemon. The application is a plain WSGI application served by
 .BR waitress (8)
 on port 5000.
 .PP
@@ -195,9 +195,39 @@ name, values, description and enabled.
 .TP
 .B BgpPeer
 name, local ASN, neighbor address and neighbor ASN.
+.TP
+.B NetworkSource
+URL, target ASN:COMM, mode, interval and sync/apply status.
 .PP
 Deleting a Community also deletes all related Network records. The API is
 unauthenticated; the optional user_id is stored in the audit log.
+.SH ONLINE SOURCES
+Online sources periodically fetch prefix lists over HTTP/HTTPS and synchronize
+them into a target
+.BR ASN:COMM .
+Supported modes are
+.BR ADD ,
+.BR AS-IS
+and
+.BR RECREATE .
+.B RECREATE
+is forbidden for the default community
+.BR 65534 .
+.PP
+Source URLs must use
+.B http
+or
+.BR https ,
+must not include userinfo, and query strings are stripped from logs/errors.
+Sync intervals are configured in seconds; the UI exposes presets from
+.B 1h
+to
+.BR 6m
+(backend range
+.BR 600..15552000 ).
+The background worker checks due sources and performs sync; manual sync is
+available through the API and UI. Attempt logs are sanitized before storage and
+display.
 .SH DASHBOARD
 The web page uses three left-aligned Windows-style tabs inside one centered
 75%-wide block. The outer
@@ -209,23 +239,27 @@ frames. Inactive tabs keep a dark background and vertical separators; the
 active white tab opens directly into the content area.
 .TP
 .B Сети
-Network and community hierarchy plus the bulk network form. The hierarchy is
-collapsed on first activation.
+Network and community hierarchy plus the bulk network form. Online source
+management is located in the Add networks panel below a divider. The hierarchy
+is collapsed on first activation.
 .TP
 .B BIRD
 Staged configuration, read-only generated files, Apply and BGP peer creation.
 .TP
 .B Система
-A live BIRD peers block, configuration status, BIRD restart and reconfiguration
-timestamps, a dedicated backup list and the audit log.
+A live BIRD sessions block, online sources status/log panel, configuration
+status, BIRD restart and reconfiguration timestamps, a dedicated backup list
+and the audit log.
 .PP
 The page itself does not scroll. The outer tabs block fills the viewport height
 between the header and its margins. On every tab the upper panel receives all
 free vertical space while lower panels keep their natural height. Long content
 scrolls only inside the panel that owns it.
 .PP
-The System tab order is BIRD peers, configuration status, backup and audit. The
-backup panel shows used/limit slots and one row per archive with creation time,
+The System tab order is BIRD sessions, online sources, configuration status,
+backup and audit. The online sources panel shows fetch/sync status, parsed
+count, delta, last message and a sanitized per-attempt log dialog. The backup
+panel shows used/limit slots and one row per archive with creation time,
 restore and delete actions. Configuration status reads the actual BIRD restart
 and reconfiguration timestamps from
 .BR "birdc show status" .

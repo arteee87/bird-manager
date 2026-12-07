@@ -28,6 +28,8 @@ def backup_snapshot(request):
 
 
 def _restore_backup_request(request, backup_id=None):
+    if not ctx.SYNC_LOCK.acquire(blocking=False):
+        return dict(ctx.SYNC_IN_PROGRESS_ERROR), 409
     try:
         data = request.body_data if request.body_data else {}
         ctx.engine.dispose()
@@ -53,6 +55,8 @@ def _restore_backup_request(request, backup_id=None):
         }, 200
     except Exception as e:
         return {'error': ctx._error_message(e), 'status': 'error', 'code': 'server_error'}, 500
+    finally:
+        ctx.SYNC_LOCK.release()
 
 
 @ctx.route('/api/backup/restore', method='POST')

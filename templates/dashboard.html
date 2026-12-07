@@ -60,11 +60,23 @@
                         </div>
                         <div class="panel-body hidden" id="bgp-peers-body"></div>
                     </section>
+
                 </div>
 
                 <section class="panel panel-add" id="panel-bulk">
                     <button type="button" class="panel-toggle" aria-expanded="false" data-i18n="panel.addNetworks">Добавить сети</button>
-                    <div class="panel-body hidden" id="bulk-body"></div>
+                    <div class="panel-body hidden" id="bulk-body">
+                        <div id="bulk-form-host"></div>
+                        <hr class="sources-divider">
+                        <section class="sources-section" id="sources-section">
+                            <div class="sources-header">
+                                <h3 class="sources-title" data-i18n="panel.sources">Онлайн-источники сетей</h3>
+                                <span class="panel-count" id="sources-count">…</span>
+                                <button type="button" class="btn btn-small" id="source-add-btn" data-i18n="src.add">Добавить источник</button>
+                            </div>
+                            <div id="sources-body"></div>
+                        </section>
+                    </div>
                 </section>
 
                 <section class="panel panel-add" id="panel-bgp">
@@ -148,6 +160,11 @@
                     <div class="panel-body" id="bgp-sessions-body"><span class="placeholder" data-i18n="common.loading">Загрузка…</span></div>
                 </section>
 
+                <section class="panel panel-online-sources-status" id="panel-online-sources-status">
+                    <button type="button" class="panel-toggle" aria-expanded="false" data-i18n="panel.onlineSourcesStatus">Онлайн-источники</button>
+                    <div class="panel-body hidden" id="online-sources-status-body"><span class="placeholder" data-i18n="common.loading">Загрузка…</span></div>
+                </section>
+
                 <section class="panel panel-service-protocols" id="panel-service-protocols">
                     <button type="button" class="panel-toggle" aria-expanded="false" data-i18n="panel.serviceProtocols">Сервисные протоколы</button>
                     <div class="panel-body hidden" id="service-protocols-body"><span class="placeholder" data-i18n="common.loading">Загрузка…</span></div>
@@ -186,6 +203,16 @@
         </div>
     </dialog>
 
+    <dialog id="source-log-dialog" class="ros-dialog">
+        <h2 class="ros-title" id="source-log-title" data-i18n="src.log.title">Лог обновления</h2>
+        <p class="ros-warning" id="source-log-meta"></p>
+        <pre class="ros-body" id="source-log-body" tabindex="0"></pre>
+        <div class="ros-actions">
+            <button type="button" class="btn btn-primary" id="source-log-copy" data-i18n="ros.copy">Копировать</button>
+            <button type="button" class="btn" id="source-log-close" data-i18n="ros.close">Закрыть</button>
+        </div>
+    </dialog>
+
     <!-- Prefixes the parser could not take as they are. The table is
          read-only but selectable, so the operator can copy the list before
          choosing. Nothing is written until the choice is confirmed. -->
@@ -216,6 +243,59 @@
         <p class="bulk-note" id="bulk-progress-note"></p>
         <div class="bulk-actions">
             <button type="button" class="btn" id="bulk-progress-cancel" data-i18n="bulk.cancel">Прервать</button>
+        </div>
+    </dialog>
+
+    <dialog id="source-dialog" class="cidr-dialog">
+        <h2 class="cidr-title" id="source-dialog-title" data-i18n="src.addTitle">Добавить онлайн-источник</h2>
+        <div class="cidr-body source-dialog-body">
+            <input type="hidden" id="source-id">
+            <div class="source-field">
+                <label class="field-label" for="source-url" data-i18n="src.url">URL</label>
+                <input type="text" id="source-url" class="field-input" autocomplete="off" spellcheck="false">
+            </div>
+            <div class="source-field">
+                <label class="field-label" for="source-community" data-i18n="src.community">ASN:COMM</label>
+                <input type="text" id="source-community" class="field-input" autocomplete="off" spellcheck="false" placeholder="64512:100">
+            </div>
+            <div class="source-field">
+                <label class="field-label" for="source-mode" data-i18n="src.mode">Режим</label>
+                <select id="source-mode" class="field-input">
+                    <option value="add">ADD</option>
+                    <option value="as_is" selected>AS-IS</option>
+                    <option value="recreate">RECREATE</option>
+                </select>
+            </div>
+            <div class="source-field">
+                <label class="field-label" for="source-interval" data-i18n="src.interval">Интервал</label>
+                <select id="source-interval" class="field-input">
+                    <option value="3600" data-i18n="src.interval.1h">1 час</option>
+                    <option value="43200" data-i18n="src.interval.12h">12 часов</option>
+                    <option value="86400" data-i18n="src.interval.1d">1 день</option>
+                    <option value="604800" data-i18n="src.interval.7d">7 дней</option>
+                    <option value="1209600" data-i18n="src.interval.2w">2 недели</option>
+                    <option value="2592000" data-i18n="src.interval.1m">1 месяц</option>
+                    <option value="15552000" data-i18n="src.interval.6m">6 месяцев</option>
+                </select>
+            </div>
+            <div class="source-field source-field-inline">
+                <label class="field-label field-label-inline"><input type="checkbox" id="source-enabled" checked> <span data-i18n="src.enabled">Вкл</span></label>
+            </div>
+        </div>
+        <div class="cidr-actions">
+            <button type="button" class="btn btn-primary" id="source-save" data-i18n="src.save">Сохранить</button>
+            <button type="button" class="btn" id="source-cancel" data-i18n="src.cancel">Отмена</button>
+        </div>
+    </dialog>
+
+    <dialog id="source-delete-dialog" class="cidr-dialog">
+        <h2 class="cidr-title" id="source-delete-title" data-i18n="src.deleteTitle">Удалить источник</h2>
+        <p class="cidr-note" id="source-delete-note"></p>
+        <label class="field-label"><input type="checkbox" id="source-delete-community"> <span data-i18n="src.deleteAlsoCommunity">Также удалить ASN:COMM</span></label>
+        <p class="cidr-note" data-i18n="src.deleteWarn">Community будет пересоздана при следующей синхронизации, если источник останется.</p>
+        <div class="cidr-actions">
+            <button type="button" class="btn btn-danger" id="source-delete-confirm" data-i18n="src.delete">Удалить</button>
+            <button type="button" class="btn" id="source-delete-cancel" data-i18n="src.cancel">Отмена</button>
         </div>
     </dialog>
 

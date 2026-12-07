@@ -153,6 +153,11 @@ ASN, которого нет среди community, даёт пустой фил�
 | POST | `/api/communities` | создать community |
 | PUT | `/api/communities/<community_id>` | изменить community |
 | DELETE | `/api/communities/<community_id>` | удалить community и все связанные сети |
+| GET | `/api/sources` | список онлайн-источников |
+| POST | `/api/sources` | создать онлайн-источник |
+| PUT | `/api/sources/<source_id>` | изменить онлайн-источник |
+| DELETE | `/api/sources/<source_id>` | удалить онлайн-источник |
+| POST | `/api/sources/<source_id>/sync` | синхронизировать источник сейчас |
 | GET | `/api/bgp_peers` | список BGP peers |
 | GET | `/api/bgp_peers/count` | количество BGP peers без содержимого |
 | POST | `/api/bgp_peers` | создать BGP peer |
@@ -472,6 +477,34 @@ Community без включённых сетей автоматически пе
 
 `DELETE /api/communities/<community_id>` каскадно удаляет все связанные Network-записи,
 их policy-ссылки и generated-файлы.
+
+## Online network sources
+
+Источники периодически загружают списки префиксов по URL и синхронизируют выбранное `ASN:COMM`.
+
+### `GET /api/sources`
+
+Возвращает `{ "sources": [...] }`. Каждый источник содержит `id`, `url`, `community_id`, `community_name`, `community_exists`, `mode`, `interval_seconds`, `enabled`, `last_status`, `last_stage`, `last_error`, `last_error_kind`, `http_status`, `last_checked_at`, `last_success_at`, `last_changed_at`, `last_duration_ms`, `last_counts`, `previous_parsed_count`, `change_delta`, `last_message`, `has_attempt_log`, `last_apply_status`, `last_apply_detail`. Полный лог последней попытки через list endpoint не отдаётся.
+
+### `GET /api/sources/<source_id>/log`
+
+Возвращает sanitized лог последней попытки: `id`, `url`, `community_name`, `last_checked_at`, `last_status`, `last_error_kind`, `http_status`, `last_message`, `last_error`, `last_attempt_log`.
+
+### `POST /api/sources`
+
+Создаёт источник. Поля: `url`, `community` (или `community_name`), `mode` (`add`/`as_is`/`recreate`), `interval_seconds` (`600..15552000`), `enabled`. URL должен быть `http/https`, без `user:pass@`; query в логах/ошибках не сохраняется. `ADD` нельзя смешивать с `AS-IS/RECREATE` на одном `community_name`; `AS-IS/RECREATE` должен быть единственным источником. `RECREATE` запрещён для `65534`.
+
+### `PUT /api/sources/<source_id>`
+
+Обновляет источник. При смене `url`/`community`/`mode` сбрасываются кэш и статус (`etag`, `last_modified`, `content_hash`, `last_status` и т.д.). Проверяются дубликаты и конфликты режимов.
+
+### `DELETE /api/sources/<source_id>`
+
+Удаляет источник. Параметр `delete_community=1` удаляет в одной транзакции источник, целевой Community и все его сети; другие источники на том же `community_name` отвязываются (`community_id=NULL`) и не удаляются. Для `65534` с `delete_community=1` возвращается `409 source_delete_default_community`.
+
+### `POST /api/sources/<source_id>/sync`
+
+Ручная синхронизация «сейчас». Всегда выполняет полный GET. Возвращает `200` с `status: ok|error`, `changed`, `apply_status`, `counts`, `source`; операционные ошибки fetch/parse/apply возвращаются в теле с `code`, HTTP остаётся `200`. Конфликт с уже выполняющейся синхронизацией возвращает `409 source_sync_in_progress`.
 
 ## BGP peers
 

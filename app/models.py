@@ -1,4 +1,16 @@
-from sqlalchemy import Boolean, Column, DateTime, Integer, MetaData, String, Text, inspect, text
+from sqlalchemy import (
+    Boolean,
+    Column,
+    DateTime,
+    Index,
+    Integer,
+    MetaData,
+    String,
+    Text,
+    UniqueConstraint,
+    inspect,
+    text,
+)
 from sqlalchemy.orm import declarative_base
 from sqlalchemy.schema import CreateTable
 
@@ -156,6 +168,21 @@ def ensure_schema(engine):
             ))
             log.info('[INFO] bgp_peers: export_all added')
 
+        # Online source observability fields (additive).
+        try:
+            ns_columns = {column['name'] for column in inspector.get_columns('network_sources')}
+        except Exception:
+            ns_columns = set()
+        if ns_columns:
+            for col_name, col_sql in (
+                ('previous_parsed_count', 'ALTER TABLE network_sources ADD COLUMN previous_parsed_count INTEGER'),
+                ('last_attempt_log', 'ALTER TABLE network_sources ADD COLUMN last_attempt_log TEXT'),
+                ('last_error_kind', 'ALTER TABLE network_sources ADD COLUMN last_error_kind VARCHAR(40)'),
+            ):
+                if col_name not in ns_columns:
+                    connection.execute(text(col_sql))
+                    log.info(f'[INFO] network_sources: {col_name} added')
+
         try:
             _ensure_bgp_peer_neighbor_unique(connection)
         except Exception as exc:
@@ -210,6 +237,44 @@ class AuditLog(Base):
     timestamp = Column(DateTime, default=local_now, index=True)
     user_id = Column(String(50))
     diff_summary = Column(Text)
+
+
+class NetworkSource(Base):
+    __tablename__ = 'network_sources'
+    __table_args__ = (
+        UniqueConstraint('url', 'community_name', name='uq_network_sources_url_name'),
+        Index('ix_network_sources_due', 'enabled', 'last_checked_at'),
+        Index('ix_network_sources_community', 'community_id'),
+        Index('ix_network_sources_name', 'community_name'),
+    )
+
+    id = Column(Integer, primary_key=True)
+    url = Column(Text, nullable=False)
+    community_name = Column(String(64), nullable=False)
+    community_id = Column(Integer, nullable=True)
+    community_values = Column(Text)
+    community_description = Column(Text)
+    community_enabled = Column(Boolean, nullable=False, default=True, server_default=text('1'))
+    mode = Column(String(20), nullable=False)
+    interval_seconds = Column(Integer, nullable=False)
+    enabled = Column(Boolean, nullable=False, default=True, server_default=text('1'))
+    last_status = Column(String(20))
+    last_stage = Column(String(20))
+    last_error = Column(Text)
+    http_status = Column(Integer)
+    last_checked_at = Column(DateTime)
+    last_success_at = Column(DateTime)
+    last_changed_at = Column(DateTime)
+    last_duration_ms = Column(Integer)
+    etag = Column(String(255))
+    last_modified = Column(String(255))
+    content_hash = Column(String(64))
+    last_counts = Column(Text)
+    previous_parsed_count = Column(Integer)
+    last_attempt_log = Column(Text)
+    last_error_kind = Column(String(40))
+    last_apply_status = Column(String(20))
+    last_apply_detail = Column(Text)
 
 
 class BgpPeer(Base):

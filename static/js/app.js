@@ -192,8 +192,12 @@ function initCollapsiblePanels() {
             btn.setAttribute('aria-expanded', isExpanded ? 'false' : 'true');
             if (!isExpanded) {
                 // Re-render on expand if the language changed since last render.
-                if (section.id === 'panel-bulk') renderBulkPanel();
+                if (section.id === 'panel-bulk') {
+                    renderBulkPanel();
+                    if (sourcesLoaded) renderSources(sourcesCache); else loadSources();
+                }
                 if (section.id === 'panel-bgp') renderBgpPeerPanel();
+                if (section.id === 'panel-online-sources-status') loadOnlineSourcesStatus();
             }
             if (section.closest('#tab-panel-bird')) {
                 window.requestAnimationFrame(resizeEditorPanes);
@@ -1150,11 +1154,14 @@ function fetchCommunities() {
 
 function renderBulkPanel() {
     const body = document.getElementById('bulk-body');
+    const host = document.getElementById('bulk-form-host') || body;
     const lang = window.I18n ? window.I18n.getLang() : 'ru';
-    if (body.dataset.rendered === 'true' && body.dataset.lang === lang) return;
-    body.innerHTML = '';
-    body.dataset.rendered = 'true';
-    body.dataset.lang = lang;
+    if (body && body.dataset.rendered === 'true' && body.dataset.lang === lang) return;
+    host.innerHTML = '';
+    if (body) {
+        body.dataset.rendered = 'true';
+        body.dataset.lang = lang;
+    }
 
     /* Single row: AS:COMMUNITY + networks. */
     const formRow = document.createElement('div');
@@ -1215,9 +1222,9 @@ function renderBulkPanel() {
 
     commitBtn.addEventListener('click', () => runBulkAdd(asSelect, customInput, input, msg));
 
-    body.appendChild(formRow);
-    body.appendChild(btnRow);
-    body.appendChild(msg);
+    host.appendChild(formRow);
+    host.appendChild(btnRow);
+    host.appendChild(msg);
 
     /* Seed existing communities into the select. */
     fetchCommunities().then((data) => {
@@ -1831,6 +1838,154 @@ async function resolveCommunityId(name) {
 /* ------------------------------------------------------------------ */
 /* Config status + audit panels (R4.1.2)                               */
 /* ------------------------------------------------------------------ */
+
+function formatSourceLastSync(src) {
+    const v = src.last_checked_at || '';
+    if (!v) return '—';
+    try {
+        const d = new Date(v);
+        if (!isNaN(d.getTime())) {
+            return d.toLocaleString();
+        }
+    } catch (e) {}
+    return String(v);
+}
+
+function sourceChangeText(src) {
+    const d = src.change_delta;
+    if (d === null || d === undefined) return '—';
+    const n = Number(d);
+    if (!Number.isFinite(n)) return '—';
+    if (n > 0) return `+${n}`;
+    return String(n);
+}
+
+function sourceStatusBadgeClass(src) {
+    const st = String(src.last_status || '').toLowerCase();
+    if (st === 'ok') return 'badge badge-applied';
+    if (st === 'unchanged') return 'badge badge-applied';
+    if (st === 'error') return 'badge badge-pending';
+    return 'badge badge-other';
+}
+
+async function openSourceLogDialog(src) {
+    const dialog = document.getElementById('source-log-dialog');
+    if (!dialog) return;
+    const title = document.getElementById('source-log-title');
+    const meta = document.getElementById('source-log-meta');
+    const body = document.getElementById('source-log-body');
+    if (title) title.textContent = `${t('src.log.title')}: #${src.id} ${src.community_name || ''}`.trim();
+    if (meta) meta.textContent = `${src.url || ''} | ${formatSourceLastSync(src)} | ${src.last_message || src.last_status || ''}`;
+    if (body) body.textContent = t('common.loading');
+    dialog.showModal();
+    const data = await safeFetch(`/api/sources/${src.id}/log`, undefined);
+    if (data === null) {
+        if (body) body.textContent = t('src.log.empty');
+        return;
+    }
+    if (meta) {
+        const parts = [data.url || src.url || '', formatSourceLastSync(data), data.last_message || data.last_status || ''];
+        meta.textContent = parts.filter(Boolean).join(' | ');
+    }
+    if (body) body.textContent = data.last_attempt_log || t('src.log.empty');
+}
+
+function wireSourceLogDialog() {
+    const dialog = document.getElementById('source-log-dialog');
+    const closeBtn = document.getElementById('source-log-close');
+    const copyBtn = document.getElementById('source-log-copy');
+    if (closeBtn && dialog) closeBtn.addEventListener('click', () => dialog.close());
+    if (copyBtn) copyBtn.addEventListener('click', async () => {
+        const body = document.getElementById('source-log-body');
+        const text = body ? body.textContent || '' : '';
+        try { await navigator.clipboard.writeText(text); showToast('success', t('ros.copy')); }
+        catch (e) { showToast('error', t('m119')); }
+    });
+}
+
+async function loadOnlineSourcesStatus() {
+    const body = document.getElementById('online-sources-status-body');
+    if (!body) return;
+    const data = await safeFetch('/api/sources', undefined);
+    if (data === null) {
+        body.innerHTML = `<span class="placeholder">${escapeHtml(t('m130'))}</span>`;
+        return;
+    }
+    renderOnlineSourcesStatus(data.sources || []);
+}
+
+function renderOnlineSourcesStatus(sources) {
+    const body = document.getElementById('online-sources-status-body');
+    if (!body) return;
+    body.innerHTML = '';
+    if (!sources.length) {
+        body.innerHTML = `<span class="placeholder">${escapeHtml(t('src.empty'))}</span>`;
+        return;
+    }
+    const wrap = document.createElement('div');
+    wrap.className = 'peer-table-wrap';
+    const table = document.createElement('table');
+    table.className = 'record-table peer-table sources-status-table';
+    const thead = document.createElement('thead');
+    const hr = document.createElement('tr');
+    [
+        t('src.col.id'), t('src.col.link'), t('src.col.comm'), t('src.col.parsed'),
+        t('src.col.change'), t('src.col.lastSync'), t('src.col.status'), t('src.col.lastMessage'), t('src.col.log')
+    ].forEach(label => {
+        const th = document.createElement('th');
+        th.textContent = label;
+        hr.appendChild(th);
+    });
+    thead.appendChild(hr);
+    table.appendChild(thead);
+    const tbody = document.createElement('tbody');
+    sources.forEach(src => {
+        const tr = document.createElement('tr');
+        const parsed = src.last_counts && src.last_counts.parsed !== undefined ? src.last_counts.parsed : '—';
+        const change = sourceChangeText(src);
+        const changeClass = change.startsWith('+') ? 'delta-pos' : (change.startsWith('-') ? 'delta-neg' : 'delta-zero');
+        const stRaw = String(src.last_status || 'pending');
+        const statusText = t('src.status.' + stRaw) || stRaw;
+        const msg = src.last_message || (src.http_status ? `HTTP ${src.http_status}` : '—');
+        const cells = [
+            String(src.id ?? ''),
+            String(src.url || ''),
+            String(src.community_name || ''),
+            String(parsed),
+            change,
+            formatSourceLastSync(src),
+            statusText,
+            String(msg),
+        ];
+        cells.forEach((val, idx) => {
+            const td = document.createElement('td');
+            if (idx === 1 || idx === 2) td.className = 'mono';
+            if (idx === 4) td.className = changeClass;
+            td.textContent = val;
+            if (idx === 1) td.title = String(src.url || '');
+            tr.appendChild(td);
+        });
+        const statusTd = tr.children[6];
+        statusTd.textContent = '';
+        const badge = document.createElement('span');
+        badge.className = sourceStatusBadgeClass(src);
+        badge.textContent = statusText;
+        statusTd.appendChild(badge);
+
+        const logTd = document.createElement('td');
+        const logBtn = document.createElement('button');
+        logBtn.type = 'button';
+        logBtn.className = 'btn btn-small btn-ros';
+        logBtn.textContent = t('src.log.btn');
+        logBtn.addEventListener('click', () => openSourceLogDialog(src));
+        logTd.appendChild(logBtn);
+        tr.appendChild(logTd);
+        tbody.appendChild(tr);
+    });
+    table.appendChild(tbody);
+    wrap.appendChild(table);
+    body.appendChild(wrap);
+}
 
 async function loadConfigStatus() {
     const data = await safeFetch('/api/config/status?filename=networks.conf', undefined);
@@ -3083,6 +3238,7 @@ async function loadTabContent(name) {
         return;
     }
     await loadBirdPeers();
+    await loadOnlineSourcesStatus();
     await loadConfigStatus();
     await loadAudit();
 }
@@ -3167,6 +3323,7 @@ async function refreshCounts() {
     REFRESH_COUNTS_PROMISE = (async () => {
         const data = await safeFetch('/api/networks/count', undefined);
         const peerData = await safeFetch('/api/bgp_peers/count', undefined);
+        const sourceData = await safeFetch('/api/sources', undefined);
         if (data !== null) {
             const counter = document.getElementById('networks-count');
             if (counter) counter.textContent = data.count;
@@ -3174,6 +3331,21 @@ async function refreshCounts() {
         if (peerData !== null) {
             const peerCounter = document.getElementById('bgp-peers-count');
             if (peerCounter) peerCounter.textContent = peerData.count;
+        }
+        if (sourceData !== null) {
+            const sourceCounter = document.getElementById('sources-count');
+            const list = sourceData.sources || [];
+            if (sourceCounter) sourceCounter.textContent = String(list.length);
+            // If panel is visible, keep it fresh.
+            const bulkBody = document.getElementById('bulk-body');
+            if (bulkBody && !bulkBody.classList.contains('hidden')) {
+                sourcesLoaded = true;
+                sourcesCache = list;
+                renderSources(sourcesCache);
+            } else {
+                sourcesCache = list;
+                sourcesLoaded = true;
+            }
         }
     })();
     try { await REFRESH_COUNTS_PROMISE; } finally { REFRESH_COUNTS_PROMISE = null; }
@@ -3200,6 +3372,7 @@ async function refreshDashboard() {
         await refreshBirdTab();
     } else {
         await loadBirdPeers();
+        await loadOnlineSourcesStatus();
         await loadConfigStatus();
         await loadAudit();
     }
@@ -3234,15 +3407,21 @@ function wireLangToggle() {
         // Re-render JS-built panels so their labels follow the new language.
         const bulkBody = document.getElementById('bulk-body');
         if (bulkBody && !bulkBody.classList.contains('hidden')) {
-            bulkBody.innerHTML = '';
+            const host = document.getElementById('bulk-form-host');
+            if (host) host.innerHTML = '';
             bulkBody.dataset.rendered = '';
             renderBulkPanel();
+            if (sourcesLoaded) renderSources(sourcesCache); else loadSources();
         }
         const bgpBody = document.getElementById('bgp-body');
         if (bgpBody && !bgpBody.classList.contains('hidden')) {
             bgpBody.innerHTML = '';
             bgpBody.dataset.rendered = '';
             renderBgpPeerPanel();
+        }
+        const ossBody = document.getElementById('online-sources-status-body');
+        if (ossBody && !ossBody.classList.contains('hidden')) {
+            loadOnlineSourcesStatus().catch(() => {});
         }
         refreshDashboard().catch(() => {});
     });
@@ -3267,6 +3446,208 @@ function handleRoute() {
 /* ------------------------------------------------------------------ */
 /* Initialization                                                      */
 /* ------------------------------------------------------------------ */
+
+/* ------------------------------------------------------------------ */
+/* Online sources panel                                                */
+/* ------------------------------------------------------------------ */
+
+let sourcesCache = [];
+let sourcesLoaded = false;
+
+function normalizeSourceMode(mode) {
+    const m = String(mode || '').trim().toLowerCase();
+    return (m === 'add' || m === 'as_is' || m === 'recreate') ? m : 'as_is';
+}
+
+function sourceStatusText(src) {
+    const st = String(src.last_status || 'pending');
+    const apply = String(src.last_apply_status || '');
+    const err = src.last_error ? `: ${src.last_error}` : '';
+    if (st === 'error') return t('src.status.error') + err;
+    if (st === 'ok' && apply === 'skipped_dirty') return t('src.apply.skipped_dirty');
+    if (st === 'ok' && apply === 'error') return t('src.apply.error') + (src.last_apply_detail ? `: ${src.last_apply_detail}` : '');
+    if (st === 'ok' && apply === 'ok') return t('src.status.ok');
+    if (st === 'unchanged') return t('src.status.unchanged');
+    return t('src.status.pending');
+}
+
+async function loadSources() {
+    const data = await safeFetch('/api/sources', undefined);
+    if (data === null) return;
+    sourcesLoaded = true;
+    sourcesCache = data.sources || [];
+    renderSources(sourcesCache);
+    const counter = document.getElementById('sources-count');
+    if (counter) counter.textContent = String(sourcesCache.length);
+}
+
+const SOURCE_INTERVAL_PRESETS = [3600, 43200, 86400, 604800, 1209600, 2592000, 15552000];
+
+function formatSourceInterval(seconds) {
+    const s = Number(seconds);
+    const labels = {
+        3600: 'src.interval.1h', 43200: 'src.interval.12h', 86400: 'src.interval.1d',
+        604800: 'src.interval.7d', 1209600: 'src.interval.2w', 2592000: 'src.interval.1m', 15552000: 'src.interval.6m',
+    };
+    return labels[s] ? t(labels[s]) : String(s) + 's';
+}
+
+function renderSources(sources) {
+    sourcesCache = Array.isArray(sources) ? sources : [];
+    const body = document.getElementById('sources-body');
+    if (!body) return;
+    body.innerHTML = '';
+    if (!sourcesCache.length) {
+        const empty = document.createElement('span');
+        empty.className = 'placeholder';
+        empty.textContent = t('src.empty');
+        body.appendChild(empty);
+        return;
+    }
+    const table = document.createElement('table');
+    table.className = 'data-table sources-table';
+    table.innerHTML = `<thead><tr>
+        <th>${escapeHtml(t('src.url'))}</th>
+        <th>${escapeHtml(t('src.community'))}</th>
+        <th>${escapeHtml(t('src.mode'))}</th>
+        <th>${escapeHtml(t('src.interval'))}</th>
+        <th>${escapeHtml(t('src.enabled'))}</th>
+        <th>${escapeHtml(t('src.status'))}</th>
+        <th>${escapeHtml(t('src.actions'))}</th>
+    </tr></thead>`;
+    const tbody = document.createElement('tbody');
+    sourcesCache.forEach((src) => {
+        const tr = document.createElement('tr');
+        const mode = normalizeSourceMode(src.mode);
+        tr.innerHTML = `
+            <td class="mono">${escapeHtml(src.url || '')}</td>
+            <td class="mono">${escapeHtml(src.community_name || '')}</td>
+            <td>${escapeHtml(mode.toUpperCase())}</td>
+            <td>${escapeHtml(formatSourceInterval(src.interval_seconds))}</td>
+            <td>${src.enabled ? '✓' : ''}</td>
+            <td>${escapeHtml(sourceStatusText(src))}</td>
+            <td class="actions-cell"></td>`;
+        const actions = tr.querySelector('.actions-cell');
+        const syncBtn = document.createElement('button');
+        syncBtn.type = 'button'; syncBtn.className = 'btn btn-small'; syncBtn.textContent = t('src.sync');
+        syncBtn.addEventListener('click', async () => {
+            syncBtn.disabled = true;
+            syncBtn.classList.add('is-loading');
+            syncBtn.textContent = t('src.syncing');
+            await syncSourceNow(src.id);
+        });
+        const editBtn = document.createElement('button');
+        editBtn.type = 'button'; editBtn.className = 'btn btn-small'; editBtn.textContent = t('src.edit');
+        editBtn.addEventListener('click', () => openSourceDialog(src));
+        const delBtn = document.createElement('button');
+        delBtn.type = 'button'; delBtn.className = 'btn btn-small btn-danger'; delBtn.textContent = t('src.delete');
+        delBtn.addEventListener('click', () => openSourceDeleteDialog(src));
+        actions.append(syncBtn, document.createTextNode(' '), editBtn, document.createTextNode(' '), delBtn);
+        tbody.appendChild(tr);
+    });
+    table.appendChild(tbody);
+    body.appendChild(table);
+}
+
+function openSourceDialog(src) {
+    const dialog = document.getElementById('source-dialog');
+    if (!dialog) return;
+    const isEdit = !!(src && src.id);
+    document.getElementById('source-dialog-title').textContent = isEdit ? t('src.editTitle') : t('src.addTitle');
+    document.getElementById('source-id').value = isEdit ? String(src.id) : '';
+    document.getElementById('source-url').value = isEdit ? String(src.url || '') : '';
+    document.getElementById('source-community').value = isEdit ? String(src.community_name || '') : '';
+    document.getElementById('source-mode').value = isEdit ? normalizeSourceMode(src.mode) : 'as_is';
+    const rawInterval = isEdit ? Number(src.interval_seconds ?? 3600) : 3600;
+    const interval = SOURCE_INTERVAL_PRESETS.includes(rawInterval) ? rawInterval : 3600;
+    document.getElementById('source-interval').value = String(interval);
+    document.getElementById('source-enabled').checked = isEdit ? !!src.enabled : true;
+    dialog.showModal();
+}
+
+async function saveSourceDialog() {
+    const id = document.getElementById('source-id').value.trim();
+    const interval = parseInt(document.getElementById('source-interval').value, 10);
+    if (!SOURCE_INTERVAL_PRESETS.includes(interval) || interval < 600) {
+        showToast('error', t('src.interval'));
+        return;
+    }
+    const payload = {
+        url: document.getElementById('source-url').value.trim(),
+        community: document.getElementById('source-community').value.trim(),
+        mode: document.getElementById('source-mode').value,
+        interval_seconds: interval,
+        enabled: !!document.getElementById('source-enabled').checked,
+    };
+    const isEdit = !!id;
+    const path = isEdit ? `/api/sources/${id}` : '/api/sources';
+    const method = isEdit ? 'PUT' : 'POST';
+    try {
+        await apiFetch(path, { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+        document.getElementById('source-dialog').close();
+        await loadSources();
+        await refreshCounts();
+    } catch (err) {
+        toastError(endpointLabel(path))(err);
+    }
+}
+
+function openSourceDeleteDialog(src) {
+    const dialog = document.getElementById('source-delete-dialog');
+    if (!dialog) return;
+    dialog.dataset.sourceId = String(src.id);
+    dialog.dataset.communityName = String(src.community_name || '');
+    document.getElementById('source-delete-note').textContent = `${src.url || ''} → ${src.community_name || ''}`;
+    document.getElementById('source-delete-community').checked = false;
+    dialog.showModal();
+}
+
+async function confirmDeleteSource() {
+    const dialog = document.getElementById('source-delete-dialog');
+    const id = dialog?.dataset.sourceId;
+    if (!id) return;
+    const delComm = document.getElementById('source-delete-community').checked ? '1' : '0';
+    const path = `/api/sources/${id}?delete_community=${delComm}`;
+    try {
+        await apiFetch(path, { method: 'DELETE' });
+        dialog.close();
+        await loadSources();
+        await refreshCounts();
+        await refreshDashboard();
+    } catch (err) {
+        toastError(endpointLabel(path))(err);
+    }
+}
+
+async function syncSourceNow(id) {
+    const path = `/api/sources/${id}/sync`;
+    try {
+        const data = await apiFetch(path, { method: 'POST' });
+        await loadSources();
+        await refreshCounts();
+        await refreshDashboard();
+        if (data && data.status === 'error') {
+            showToast('error', (data.error || data.code || t('src.status.error')));
+        } else {
+            showToast('success', t('src.status.ok'));
+        }
+    } catch (err) {
+        toastError(endpointLabel(path))(err);
+    }
+}
+
+function wireSourceDialogs() {
+    const addBtn = document.getElementById('source-add-btn');
+    if (addBtn) addBtn.addEventListener('click', () => openSourceDialog(null));
+    const saveBtn = document.getElementById('source-save');
+    if (saveBtn) saveBtn.addEventListener('click', () => { saveSourceDialog(); });
+    const cancelBtn = document.getElementById('source-cancel');
+    if (cancelBtn) cancelBtn.addEventListener('click', () => document.getElementById('source-dialog').close());
+    const delCancel = document.getElementById('source-delete-cancel');
+    if (delCancel) delCancel.addEventListener('click', () => document.getElementById('source-delete-dialog').close());
+    const delConfirm = document.getElementById('source-delete-confirm');
+    if (delConfirm) delConfirm.addEventListener('click', () => { confirmDeleteSource(); });
+}
 
 function initPanels() {
     const hierarchyToggle = document.querySelector('#panel-networks .panel-toggle');
@@ -3293,11 +3674,13 @@ function initPanels() {
     wireRefreshButton(); // ⟳ manual refresh in the header
     wireLangToggle(); // RU/EN language switcher
     wireConfigEditor(); // config editor panes + apply
+    wireSourceDialogs();
 }
 
 document.addEventListener('DOMContentLoaded', () => {
     initPanels();
     wireRosDialog();
+    wireSourceLogDialog();
     window.addEventListener('popstate', handleRoute);
     window.addEventListener('hashchange', handleRoute);
     const initialTab = tabFromHash();

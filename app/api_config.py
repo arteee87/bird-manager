@@ -161,6 +161,8 @@ def apply_config(request):
     blocks (variant B, see ConfigManager.apply_config_from_content);
     otherwise the existing staged file is applied.
     """
+    if not ctx.SYNC_LOCK.acquire(blocking=False):
+        return dict(ctx.SYNC_IN_PROGRESS_ERROR), 409
     try:
         data = request.body_data if request.body_data else {}
         filename = data.get('filename', 'networks.conf')
@@ -194,11 +196,15 @@ def apply_config(request):
         return result, status_code
     except Exception as e:
         return {'error': ctx._error_message(e), 'status': 'error', 'code': 'server_error'}, 500
+    finally:
+        ctx.SYNC_LOCK.release()
 
 
 @ctx.route('/api/config/rollback', method='POST')
 def rollback_config(request):
     """Rollback the last applied configuration."""
+    if not ctx.SYNC_LOCK.acquire(blocking=False):
+        return dict(ctx.SYNC_IN_PROGRESS_ERROR), 409
     try:
         filename = request.args.get('filename', [None])[0] if 'filename' in request.args else None
         if not filename:
@@ -217,6 +223,8 @@ def rollback_config(request):
         return result, status_code
     except Exception as e:
         return {'error': ctx._error_message(e), 'status': 'error', 'code': 'server_error'}, 500
+    finally:
+        ctx.SYNC_LOCK.release()
 
 
 @ctx.route('/api/config/status', method='GET')

@@ -10,6 +10,7 @@ with ``from context import engine`` — a rebind would leave a stale copy.
 import os
 import re
 import sys
+import threading
 import time
 import traceback
 
@@ -80,6 +81,30 @@ config_manager = ConfigManager(
 
 # WSGI app — route handlers registered via decorator
 ROUTES = []
+
+# Global locks for online-source sync and config apply coordination.
+# APPLY_LOCK: RLock — mutating HTTP requests (dispatcher), source sync
+# mutate/apply sections, and _regenerate_staged.
+# SYNC_LOCK: non-reentrant lock — held per-source during sync (including
+# fetch/parse); taken non-blocking by HTTP mutations that conflict with sync.
+APPLY_LOCK = threading.RLock()
+SYNC_LOCK = threading.Lock()
+MUTATION_SEQ = 0
+
+SYNC_IN_PROGRESS_ERROR = {
+    'error': 'Синхронизация источника выполняется, повторите позже',
+    'code': 'source_sync_in_progress',
+}
+
+
+def bump_mutation_seq():
+    global MUTATION_SEQ
+    MUTATION_SEQ += 1
+    return MUTATION_SEQ
+
+
+def get_mutation_seq():
+    return MUTATION_SEQ
 
 
 def route(pattern, method='GET'):
@@ -246,6 +271,12 @@ def _regenerate_staged(session):
     Returns the staged config path on success, ``None`` on failure so that
     callers (CRUD handlers) never fail because of configuration generation.
     """
+    with APPLY_LOCK:
+        return _regenerate_staged_locked(session)
+
+
+def _regenerate_staged_locked(session):
+    """Inner implementation of staged regeneration; caller holds APPLY_LOCK."""
     _bump_data_version()
     try:
         networks_list = crud.get_networks(session)

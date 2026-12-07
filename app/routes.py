@@ -482,8 +482,27 @@ def _create_wsgi_app():
         if not matched_handler:
             return _send('404 Not Found', 'application/json', json.dumps({'error': 'Not found'}).encode('utf-8'))
 
+        is_mutating = method in MUTATING_METHODS
+        is_source_sync = (
+            method == 'POST'
+            and re.match(r'^/api/sources/\d+/sync$', request.path) is not None
+        )
+        lock_held = False
         try:
+            if is_mutating and not is_source_sync:
+                context.APPLY_LOCK.acquire()
+                lock_held = True
             result = matched_handler(request=request)
+            success = False
+            if isinstance(result, _RawResponse):
+                success = result.status_phrase.startswith('2')
+            elif isinstance(result, tuple):
+                _body_obj, _status_code = result
+                success = 200 <= int(_status_code) < 400
+            elif isinstance(result, dict):
+                success = True
+            if lock_held and is_mutating and not is_source_sync and success:
+                context.bump_mutation_seq()
             if isinstance(result, _RawResponse):
                 return _send(result.status_phrase, result.content_type, result.body)
             if isinstance(result, tuple):
@@ -499,6 +518,8 @@ def _create_wsgi_app():
             return _send(_status_phrase(500), 'application/json',
                          json.dumps({'error': message, 'status': 'error'}).encode('utf-8'))
         finally:
+            if lock_held:
+                context.APPLY_LOCK.release()
             # Close DB sessions opened during this request — prevents QueuePool
             # exhaustion under concurrent dashboard polling (R4.1.3 auto refresh).
             close_all_sessions()
@@ -711,6 +732,7 @@ try:
     from . import api_config  # noqa: F401 — registers routes on import
     from . import api_backup  # noqa: F401 — registers routes on import
     from . import api_system  # noqa: F401 — registers routes on import
+    from . import api_sources  # noqa: F401 — registers routes on import
 except ImportError:
     import api_networks  # noqa: F401 — registers routes on import
     import api_communities  # noqa: F401 — registers routes on import
@@ -718,6 +740,7 @@ except ImportError:
     import api_config  # noqa: F401 — registers routes on import
     import api_backup  # noqa: F401 — registers routes on import
     import api_system  # noqa: F401 — registers routes on import
+    import api_sources  # noqa: F401 — registers routes on import
 
 
 # ==================== WSGI Entrypoint ====================
@@ -766,14 +789,26 @@ if __name__ == '__main__':
     host = args.host or _listen_address()
     _log_access_settings(_access_settings())
     log.info(f"[START] bird-manager API server launching on http://{host}:{args.port} ...")
+    worker = None
     try:
         if args.test_mode:
             _serve_with_timeout(host=host, port=args.port, timeout_sec=args.timeout)
             log.info("[OK] bird-manager test mode finished without startup errors.")
         else:
+            try:
+                from .sync_worker import start_worker, stop_worker
+            except ImportError:
+                from sync_worker import start_worker, stop_worker
+            worker = start_worker()
             import waitress
             log.info(f"[OK] bird-manager API server started successfully on http://{host}:{args.port}")
-            waitress.serve(app, host=host, port=args.port)
+            try:
+                waitress.serve(app, host=host, port=args.port)
+            finally:
+                try:
+                    stop_worker()
+                except Exception:
+                    pass
     except Exception as e:
         log.error(f"[ERROR] Failed to start bird-manager API server: {e}")
         sys.exit(1)

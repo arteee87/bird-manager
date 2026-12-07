@@ -1,10 +1,10 @@
 bird-manager for Debian
 ========================
 
-bird-manager is a Web dashboard for BIRD network, ASN:COMM and BGP peer
-management. SQLite is the only and enforced data source for the BIRD daemon.
-The service renders split BIRD configuration files into staging and publishes
-them only after an explicit Apply.
+bird-manager is a Web dashboard for BIRD network, ASN:COMM, BGP peer and
+online network-source management. SQLite is the only and enforced data source
+for the BIRD daemon. The service renders split BIRD configuration files into
+staging and publishes them only after an explicit Apply.
 
 See the full manual: `man bird-manager`.
 
@@ -75,6 +75,17 @@ BGP peers
 BGP peers are managed through the web panel and API. Each peer has an identifier
 name, local ASN, neighbor IPv4 and neighbor ASN. Peer reachability routes are
 generated in `routes.conf`; the BGP protocol itself is generated in `core.conf`.
+
+Online network sources
+----------------------
+
+Online sources fetch prefix lists by URL and sync them into a selected
+`ASN:COMM`. Modes: `ADD` (only add/attach), `AS-IS` (mirror membership),
+`RECREATE` (recreate target community and replace membership). Intervals are
+preset in UI (`1h..6m`, backend `600..15552000` seconds). Manual sync is
+available via API/UI; the System tab shows status, delta, last message and
+sanitized attempt log. Source URLs must be `http/https` without userinfo;
+query strings are not logged.
 
 Database behavior
 -----------------

@@ -7,20 +7,20 @@ context at call time so rebinding (tests, restore) stays visible.
 # Conditional imports — work both as package and as script entry point
 try:
     from . import context as ctx
-    from .models import Community
+    from .models import Community, NetworkSource, AuditLog
     from .validators import (
-    derive_community_values,
-    validate_community_name,
-    validate_community_ref,
-)
+        derive_community_values,
+        validate_community_name,
+        validate_community_ref,
+    )
 except ImportError:
     import context as ctx
-    from models import Community
+    from models import Community, NetworkSource, AuditLog
     from validators import (
-    derive_community_values,
-    validate_community_name,
-    validate_community_ref,
-)
+        derive_community_values,
+        validate_community_name,
+        validate_community_ref,
+    )
 
 
 @ctx.route('/api/communities', method='GET')
@@ -121,6 +121,9 @@ def update_community(request):
     information of their own. A value the operator set explicitly, or a list of
     them, is left alone.
     """
+    if not ctx.SYNC_LOCK.acquire(blocking=False):
+        return dict(ctx.SYNC_IN_PROGRESS_ERROR), 409
+    session = None
     try:
         data = request.body_data if request.body_data else {}
         if 'enabled' in data and not isinstance(data['enabled'], bool):
@@ -142,17 +145,20 @@ def update_community(request):
         else:
             updates.pop('values', None)
 
+        old_name = str(existing.name or '').strip()
+        new_name = old_name
         if 'name' in data:
             name, derived, error, code = validate_community_name(data['name'])
             if error:
                 return {'error': error, 'code': code}, 400
             updates['name'] = name
+            new_name = name
             # Auto-managed means "equals what the old name implies". Anything
             # else was chosen on purpose and survives the rename.
             if (existing.values or '').strip() == (derive_community_values(existing.name) or ''):
                 updates['values'] = derived
 
-        if 'name' in updates:
+        if 'name' in updates and updates['name'] != old_name:
             duplicate = session.query(Community).filter(
                 Community.name == updates['name'],
                 Community.id != community_id,
@@ -160,23 +166,88 @@ def update_community(request):
             if duplicate is not None:
                 return {'error': 'Community name already exists', 'code': 'duplicate_community_name'}, 409
 
-        community = ctx.crud.update_community(
-            session=session, community_id=community_id, **updates
+        # Preflight source conflicts for rename (before commit).
+        attached_sources = session.query(NetworkSource).filter(
+            NetworkSource.community_id == community_id
+        ).all()
+        if new_name != old_name and attached_sources:
+            # Duplicate (url, community_name) against sources already at new_name.
+            for src in attached_sources:
+                conflict = session.query(NetworkSource).filter(
+                    NetworkSource.url == src.url,
+                    NetworkSource.community_name == new_name,
+                    NetworkSource.id != src.id,
+                ).first()
+                if conflict is not None:
+                    return {'error': 'Источник с таким URL и ASN:COMM уже существует', 'code': 'duplicate_source'}, 409
+            # Mode compatibility: moved sources + sources already at new_name.
+            existing_at_new = session.query(NetworkSource).filter(
+                NetworkSource.community_name == new_name,
+                NetworkSource.community_id != community_id,
+            ).all()
+            modes = [str(s.mode or '').strip().lower() for s in attached_sources]
+            modes += [str(s.mode or '').strip().lower() for s in existing_at_new]
+            authoritative = {'as_is', 'recreate'}
+            has_auth = any(m in authoritative for m in modes)
+            has_add = any(m == 'add' for m in modes)
+            if has_auth and (len(modes) > 1 or has_add):
+                return {'error': 'Несовместимые режимы источников для одного ASN:COMM', 'code': 'source_mode_conflict'}, 409
+
+        # Apply community updates.
+        for key, value in updates.items():
+            if hasattr(existing, key):
+                setattr(existing, key, value)
+
+        # Update attached sources: follow rename and refresh snapshot.
+        for src in attached_sources:
+            src.community_name = new_name
+            src.community_values = existing.values
+            src.community_description = existing.description
+            src.community_enabled = bool(existing.enabled)
+
+        # Update detached sources with same (new) name snapshot as well.
+        detached_same_name = session.query(NetworkSource).filter(
+            NetworkSource.community_name == new_name,
+            NetworkSource.community_id.is_(None),
+        ).all()
+        for src in detached_same_name:
+            if any(src.id == a.id for a in attached_sources):
+                continue
+            src.community_values = existing.values
+            src.community_description = existing.description
+            src.community_enabled = bool(existing.enabled)
+
+        session.commit()
+
+        audit = AuditLog(
+            action='UPDATE_COMMUNITY',
+            user_id='system',
+            diff_summary=f'Updated community {community_id}: {updates}',
         )
-        if community:
-            ctx._regenerate_staged(session)
-            return {'community': {
-                'id': community.id, 'name': community.name, 'values': community.values, 'description': community.description,
-                'enabled': community.enabled,
-            }}, 200
-        return {'error': 'Community not found', 'code': 'community_not_found'}, 404
+        session.add(audit)
+        session.commit()
+
+        ctx._regenerate_staged(session)
+        return {'community': {
+            'id': existing.id, 'name': existing.name, 'values': existing.values, 'description': existing.description,
+            'enabled': existing.enabled,
+        }}, 200
     except Exception as e:
+        try:
+            if session is not None:
+                session.rollback()
+        except Exception:
+            pass
         return {'error': ctx._error_message(e), 'code': 'server_error'}, 500
+    finally:
+        ctx.SYNC_LOCK.release()
 
 
 @ctx.route('/api/communities/<int:community_id>', method='DELETE')
 def delete_community(request):
     """Delete a community record."""
+    if not ctx.SYNC_LOCK.acquire(blocking=False):
+        return dict(ctx.SYNC_IN_PROGRESS_ERROR), 409
     try:
         community_id = int(request.path.split('/')[-1])
 
@@ -197,3 +268,5 @@ def delete_community(request):
         return {'error': 'Community not found', 'code': 'community_not_found'}, 404
     except Exception as e:
         return {'error': ctx._error_message(e), 'code': 'server_error'}, 500
+    finally:
+        ctx.SYNC_LOCK.release()

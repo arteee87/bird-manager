@@ -5,11 +5,11 @@ import json
 from sqlalchemy.orm import Session
 
 try:
-    from .models import Network, Community, AuditLog, BgpPeer
+    from .models import Network, Community, AuditLog, BgpPeer, NetworkSource
     from .parsing_engine import ParsingEngine, network_sort_key
     from .config_generator import _as_community_ids
 except ImportError:
-    from models import Network, Community, AuditLog, BgpPeer
+    from models import Network, Community, AuditLog, BgpPeer, NetworkSource
     from parsing_engine import ParsingEngine, network_sort_key
     from config_generator import _as_community_ids
 
@@ -365,6 +365,118 @@ class CRUDOperations:
         return comm
 
     @staticmethod
+    def snapshot_community_sources(session: Session, community, names=None):
+        """Copy community settings into source snapshots.
+
+        Updates sources bound to the community and detached sources with the
+        same community_name. When *names* is provided, also snapshot detached
+        sources whose community_name is in that set.
+        """
+        if community is None:
+            return 0
+        names_set = {str(community.name or '').strip()}
+        if names:
+            names_set.update(str(n).strip() for n in names if str(n).strip())
+        names_set.discard('')
+        sources = session.query(NetworkSource).filter(
+            (NetworkSource.community_id == community.id)
+            | (NetworkSource.community_name.in_(list(names_set)))
+        ).all()
+        seen = set()
+        changed = 0
+        for src in sources:
+            if src.id in seen:
+                continue
+            seen.add(src.id)
+            src.community_values = community.values
+            src.community_description = community.description
+            src.community_enabled = bool(community.enabled)
+            if src.community_id == community.id:
+                src.community_name = str(community.name or '').strip()
+            changed += 1
+        return changed
+
+    @staticmethod
+    def detach_sources_for_community(session: Session, community_id: int):
+        """Detach sources from a community without deleting them."""
+        sources = session.query(NetworkSource).filter(
+            NetworkSource.community_id == community_id
+        ).all()
+        for src in sources:
+            src.community_id = None
+        return len(sources)
+
+    @staticmethod
+    def check_source_mode_conflict(session: Session, community_name: str,
+                                   exclude_ids=None, new_mode=None,
+                                   replace_id=None):
+        """Return 'source_mode_conflict' when modes on a community_name clash.
+
+        Rules: ADD only with ADD. AS-IS/RECREATE only alone on that name.
+        *exclude_ids* removes sources from consideration (for delete/replace).
+        *new_mode* adds a virtual source with that mode. *replace_id* replaces
+        that source's mode with *new_mode*.
+        """
+        exclude_ids = set(exclude_ids or ())
+        name = str(community_name or '').strip()
+        if not name:
+            return None
+        sources = session.query(NetworkSource).filter(
+            NetworkSource.community_name == name
+        ).all()
+        modes = []
+        for src in sources:
+            if src.id in exclude_ids:
+                continue
+            mode = str(src.mode or '').strip().lower()
+            if replace_id is not None and src.id == replace_id:
+                if new_mode is None:
+                    continue
+                mode = str(new_mode).strip().lower()
+            modes.append(mode)
+        if replace_id is None and new_mode is not None:
+            modes.append(str(new_mode).strip().lower())
+        if not modes:
+            return None
+        authoritative = {'as_is', 'recreate'}
+        has_auth = any(m in authoritative for m in modes)
+        has_add = any(m == 'add' for m in modes)
+        if has_auth and (len(modes) > 1 or has_add):
+            return 'source_mode_conflict'
+        # All ADD is fine; single authoritative is fine.
+        if not has_auth and any(m != 'add' for m in modes):
+            # Unknown mode - should not happen, but be safe.
+            return 'source_mode_conflict'
+        return None
+
+    @staticmethod
+    def delete_community_rows(session: Session, community_id: int):
+        """Delete a community and its networks without committing.
+
+        Snapshots and detaches online sources. Returns a dict with the
+        deleted Community, related network count, and detached source count,
+        or None if the community was not found.
+        """
+        comm = session.query(Community).filter(Community.id == community_id).first()
+        if not comm:
+            return None
+        # Snapshot before deletion (same transaction).
+        CRUDOperations.snapshot_community_sources(session, comm)
+        related = [
+            network for network in session.query(Network).all()
+            if comm.id in _as_community_ids(network.community_ids)
+        ]
+        for network in related:
+            session.delete(network)
+        detached = CRUDOperations.detach_sources_for_community(session, comm.id)
+        session.delete(comm)
+        return {
+            'community': comm,
+            'deleted_networks': len(related),
+            'detached_sources': detached,
+        }
+
+    @staticmethod
     def delete_community(session: Session, community_id: int):
         """Delete a community record.
 
@@ -375,25 +487,23 @@ class CRUDOperations:
         Returns:
             Deleted Community object or None if not found.
         """
-        comm = session.query(Community).filter(Community.id == community_id).first()
-        if comm:
-            related = [
-                network for network in session.query(Network).all()
-                if comm.id in _as_community_ids(network.community_ids)
-            ]
-            for network in related:
-                session.delete(network)
-            session.delete(comm)
+        result = CRUDOperations.delete_community_rows(session, community_id)
+        if result:
+            comm = result['community']
             session.commit()
 
             audit = AuditLog(
                 action='DELETE_COMMUNITY',
                 user_id='system',
-                diff_summary=f'Deleted community and {len(related)} related networks: {comm.name}',
+                diff_summary=(
+                    f'Deleted community and {result["deleted_networks"]} related networks: '
+                    f'{comm.name}; detached_sources={result["detached_sources"]}'
+                ),
             )
             session.add(audit)
             session.commit()
-        return comm
+            return comm
+        return None
 
     @staticmethod
     def count_networks(session: Session) -> int:
