@@ -140,6 +140,16 @@ the body is read. Default: 1048576.
 .B BIRD_DEBUG_ERRORS
 When 1, 5xx responses carry the exception text. Keep 0 in production; the
 traceback is always written to the journal. Default: 0.
+.TP
+.B BIRD_SYNC_GUARD_RATIO
+Destructive-sync guard threshold. An as-is/recreate source sync that shrinks
+the prefix count of its target community below this ratio of the previous
+count is staged but not applied until an operator presses Apply. Set 0 to
+disable. Default: 0.5.
+.TP
+.B BIRD_SYNC_GUARD_MIN_PREVIOUS
+The guard only applies to scopes that previously held at least this many
+prefixes, so small lists do not trip it on routine fluctuation. Default: 100.
 .SH ACCESS CONTROL
 Every response carries X-Content-Type-Options, X-Frame-Options,
 Referrer-Policy, a strict Content-Security-Policy and Cache-Control: no-store.

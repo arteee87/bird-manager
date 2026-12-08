@@ -274,13 +274,19 @@ class ParsingEngine:
         ``…/24/8`` and ``…/24.5`` carry a second mask or an extra octet and
         must not be silently truncated to ``…/24``. A bare ``.``, a comma or a
         closing bracket is punctuation and does not count.
+
+        Only the characters immediately after the match are inspected: the
+        previous full-tail slice per match made extraction quadratic in the
+        input size (a 400k-line feed took minutes; it is linear now).
         """
-        rest = text[match_end:]
-        if not rest:
+        head = text[match_end:match_end + 1]
+        if not head:
             return False
-        head = rest[0]
         if head == '.':
-            return len(rest) > 1 and rest[1].isdigit()
+            # A digit right after the dot means another octet follows
+            # ("…/24.5"); a dot at end of input — or followed by anything
+            # else — is sentence punctuation. '' .isdigit() is False.
+            return text[match_end + 1:match_end + 2].isdigit()
         if head in TRAILING_PUNCTUATION:
             return False
         if head == '/':

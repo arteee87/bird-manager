@@ -11,11 +11,13 @@ try:
     from . import context as ctx
     from .backup import backup_info
     from .config_generator import _as_community_ids, is_bundle_filename
+    from .source_sync import finalize_manual_apply_statuses
     from .syntax_validator import SyntaxValidator
 except ImportError:
     import context as ctx
     from backup import backup_info
     from config_generator import _as_community_ids, is_bundle_filename
+    from source_sync import finalize_manual_apply_statuses
     from syntax_validator import SyntaxValidator
 
 
@@ -193,6 +195,21 @@ def apply_config(request):
         else:
             result = ctx.config_manager.apply_config(filename=filename, user_id=user_id)
         status_code = 200 if result['status'] in ('success', 'success_with_warning') else (404 if result.get('status') == 'file_not_found' else 400)
+        if result['status'] in ('success', 'success_with_warning'):
+            # This endpoint is the human "Apply" button. A successful apply
+            # publishes everything staged, so sources waiting for approval
+            # (pending_approval) or batching (skipped_dirty) are no longer
+            # waiting; clear the stale statuses (audit finding A7). Worker
+            # applies go through _do_apply and set per-source statuses
+            # themselves, so they are unaffected.
+            session = ctx.get_session()
+            try:
+                finalize_manual_apply_statuses(
+                    session,
+                    'warning' if result['status'] == 'success_with_warning' else 'ok',
+                )
+            finally:
+                session.close()
         return result, status_code
     except Exception as e:
         return {'error': ctx._error_message(e), 'status': 'error', 'code': 'server_error'}, 500

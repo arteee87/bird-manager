@@ -1862,6 +1862,12 @@ function sourceChangeText(src) {
 
 function sourceStatusBadgeClass(src) {
     const st = String(src.last_status || '').toLowerCase();
+    const apply = String(src.last_apply_status || '').toLowerCase();
+    // Waiting for operator approval / unapplied changes / reload warning
+    // outrank the green "ok" badge.
+    if (apply === 'pending_approval' || apply === 'skipped_dirty' || apply === 'warning') {
+        return 'badge badge-attention';
+    }
     if (st === 'ok') return 'badge badge-applied';
     if (st === 'unchanged') return 'badge badge-applied';
     if (st === 'error') return 'badge badge-pending';
@@ -1945,7 +1951,14 @@ function renderOnlineSourcesStatus(sources) {
         const change = sourceChangeText(src);
         const changeClass = change.startsWith('+') ? 'delta-pos' : (change.startsWith('-') ? 'delta-neg' : 'delta-zero');
         const stRaw = String(src.last_status || 'pending');
-        const statusText = t('src.status.' + stRaw) || stRaw;
+        const applyRaw = String(src.last_apply_status || '');
+        // A guarded or not-yet-applied sync may report last_status 'ok' or
+        // 'unchanged'; surface the waiting apply status instead of a plain
+        // "OK"/"Unchanged" badge.
+        const applyShown = ['pending_approval', 'skipped_dirty', 'warning', 'error'];
+        const statusText = (stRaw !== 'error' && applyShown.includes(applyRaw))
+            ? (t('src.apply.' + applyRaw) || applyRaw)
+            : (t('src.status.' + stRaw) || stRaw);
         const msg = src.last_message || (src.http_status ? `HTTP ${src.http_status}` : '—');
         const cells = [
             String(src.id ?? ''),
@@ -3464,8 +3477,12 @@ function sourceStatusText(src) {
     const apply = String(src.last_apply_status || '');
     const err = src.last_error ? `: ${src.last_error}` : '';
     if (st === 'error') return t('src.status.error') + err;
-    if (st === 'ok' && apply === 'skipped_dirty') return t('src.apply.skipped_dirty');
-    if (st === 'ok' && apply === 'error') return t('src.apply.error') + (src.last_apply_detail ? `: ${src.last_apply_detail}` : '');
+    if (apply === 'pending_approval') {
+        return t('src.apply.pending_approval') + (src.last_apply_detail ? `: ${src.last_apply_detail}` : '');
+    }
+    if (apply === 'skipped_dirty') return t('src.apply.skipped_dirty');
+    if (apply === 'error') return t('src.apply.error') + (src.last_apply_detail ? `: ${src.last_apply_detail}` : '');
+    if (apply === 'warning') return t('src.apply.warning') + (src.last_apply_detail ? `: ${src.last_apply_detail}` : '');
     if (st === 'ok' && apply === 'ok') return t('src.status.ok');
     if (st === 'unchanged') return t('src.status.unchanged');
     return t('src.status.pending');

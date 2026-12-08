@@ -109,6 +109,8 @@ Key variables (full list in `.env.example`):
 | `BIRD_TRUSTED_SOURCES` | `auto,127.0.0.1/32,::1/128` | Clients allowed to reach the API |
 | `BIRD_TRUSTED_ORIGINS` | empty | Origins allowed to send `POST`/`PUT`/`DELETE` |
 | `BIRD_DEBUG_ERRORS` | `0` | `1` adds exception text to 5xx responses |
+| `BIRD_SYNC_GUARD_RATIO` | `0.5` | `as_is`/`recreate` syncs shrinking a scope below this ratio wait for manual Apply; `0` disables |
+| `BIRD_SYNC_GUARD_MIN_PREVIOUS` | `100` | Minimum previous prefix count for the destructive-sync guard |
 
 `/etc/bird-manager/.env` is the packaged runtime configuration. Restart the
 service after changing it.

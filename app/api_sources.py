@@ -494,6 +494,7 @@ def sync_source_now(request):
                 'status': 'ok' if result.get('ok') else 'error',
                 'source': source_to_dict(src, session=session) if src else None,
                 'changed': bool(result.get('changed')),
+                'guard_trip': bool(result.get('guard_trip')),
                 'apply_status': result.get('apply_status'),
                 'counts': result.get('counts') or (json.loads(src.last_counts) if src and src.last_counts else None),
             }

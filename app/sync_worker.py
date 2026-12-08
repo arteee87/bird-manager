@@ -96,6 +96,7 @@ class SyncWorker:
         affected = []  # [{'id': int, 'changed': bool, 'needs_apply_retry': bool}]
         any_changed = False
         any_retry = False
+        any_guard = False
         expected_seq = start_seq
 
         for source_id in due_ids:
@@ -115,6 +116,8 @@ class SyncWorker:
 
             changed = bool(result.get('changed'))
             needs_retry = bool(result.get('needs_apply_retry'))
+            if result.get('guard_trip'):
+                any_guard = True
             if changed or needs_retry:
                 affected.append({'id': source_id, 'changed': changed, 'needs_apply_retry': needs_retry})
                 any_changed = any_changed or changed
@@ -124,17 +127,29 @@ class SyncWorker:
             return
 
         # One apply per cycle.
-        self._apply_cycle(affected, baseline_clean, any_changed, any_retry, expected_seq)
+        self._apply_cycle(affected, baseline_clean, any_changed, any_retry,
+                          expected_seq, any_guard)
 
-    def _apply_cycle(self, affected, baseline_clean, any_changed, any_retry, expected_seq):
+    def _apply_cycle(self, affected, baseline_clean, any_changed, any_retry,
+                     expected_seq, any_guard=False):
         ctx.APPLY_LOCK.acquire()
         try:
             clean_now = _is_staged_clean()
             external = ctx.get_mutation_seq() != expected_seq
             # "снова clean" means baseline was clean and no external mutation.
-            can_apply = bool(baseline_clean) and (not external)
+            # A guarded source blocks the whole cycle: staged is global, so
+            # its destructive changes cannot be published without the
+            # innocent ones.
+            can_apply = bool(baseline_clean) and (not external) and (not any_guard)
 
             if not can_apply:
+                if any_guard:
+                    # sync_source already wrote per-source provisional
+                    # statuses ('pending_approval' for the guarded source,
+                    # 'skipped_dirty' for the rest) — keep them.
+                    log.info('[SYNC] worker cycle apply deferred: guard '
+                             f'pending_approval affected={len(affected)}')
+                    return
                 self._set_apply_status_many([a['id'] for a in affected], 'skipped_dirty',
                                             'Есть неприменённые изменения; нажмите Apply')
                 return
@@ -182,6 +197,8 @@ class SyncWorker:
                         src.last_error = str(detail)[:1000]
                 elif apply_status == 'skipped_dirty':
                     src.last_stage = src.last_stage  # keep
+                elif apply_status == 'pending_approval':
+                    src.last_stage = src.last_stage  # keep; awaits operator
                 elif apply_status == 'not_needed':
                     src.last_apply_detail = None
             session.commit()

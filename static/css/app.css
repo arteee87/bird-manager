@@ -461,6 +461,7 @@ body {
 .badge-pending { background: #e5e7eb; color: #4b5563; }
 .badge-applied { background: #dcfce7; color: #166534; }
 .badge-other   { background: #fef3c7; color: #92400e; }
+.badge-attention { background: #fef3c7; color: #92400e; font-weight: 600; }
 
 /* ---- Forms, record tables, buttons (R4.1.2 / R4.2.x) ---- */
 

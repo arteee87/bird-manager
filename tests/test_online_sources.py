@@ -81,7 +81,10 @@ def http_api(tmp_path, monkeypatch):
         headers['Content-Length'] = str(len(body or b''))
         req = urllib.request.Request(base_url + path, data=body, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=10) as response:
+            # 60 s: on Windows the SQLite commit/fsync path inside a second
+            # apply can take ~10 s for a few hundred rows (pre-existing,
+            # environment-specific; CI on Linux is an order of magnitude faster).
+            with urllib.request.urlopen(req, timeout=60) as response:
                 raw = response.read()
                 return response.status, json.loads(raw) if raw else {}
         except urllib.error.HTTPError as exc:
@@ -361,7 +364,7 @@ def test_sync_lock_conflict(http_api, monkeypatch):
 
 def test_frontend_source_dialog_present():
     from pathlib import Path
-    html = Path('/root/bird-manager/templates/dashboard.html').read_text()
+    html = (Path(__file__).resolve().parents[1] / 'templates' / 'dashboard.html').read_text()
     assert 'source-delete-dialog' in html
     assert 'source-delete-community' in html
     assert 'Также удалить ASN:COMM' in html or 'src.deleteAlsoCommunity' in html
@@ -405,3 +408,335 @@ def test_worker_mode_304_heal_sets_retry(http_api, monkeypatch):
         assert src.last_apply_status == 'error'  # not healed in worker
     finally:
         session.close()
+
+
+def _gen_prefixes(n, base=0):
+    """n unique canonical /24 prefixes as a text list (10.x.y.0/24)."""
+    return '\n'.join(
+        f'10.{(base + i) // 250}.{(base + i) % 250}.0/24' for i in range(n)
+    ) + '\n'
+
+
+def _create_synced_source(request, monkeypatch, url, community, mode, n):
+    """Create a source and run its first sync; returns the source id.
+
+    Publishes the seeded staged config first: the test tree boots with
+    staged-only files, so without this the first sync would start from a
+    dirty baseline and report ``skipped_dirty`` instead of applying.
+    """
+    status, body = request('POST', '/api/config/apply', {})
+    assert status == 200
+    _mock_fetch(monkeypatch, FakeResp(200, _gen_prefixes(n)))
+    status, body = request('POST', '/api/sources', {
+        'url': url, 'community': community, 'mode': mode, 'interval_seconds': 600
+    })
+    assert status == 201
+    sid = body['source']['id']
+    status, body = request('POST', f'/api/sources/{sid}/sync')
+    assert status == 200
+    assert body['apply_status'] in ('ok', 'warning')
+    return sid
+
+
+def test_guard_blocks_autoapply_as_is(http_api, monkeypatch):
+    request, *_ = http_api
+    sid = _create_synced_source(
+        request, monkeypatch, 'https://example.com/guard1.txt', '64512:300', 'as_is', 120)
+
+    # A destructive shrink waits for explicit approval instead of auto-applying.
+    _mock_fetch(monkeypatch, FakeResp(200, _gen_prefixes(30)))
+    status, body = request('POST', f'/api/sources/{sid}/sync')
+    assert status == 200
+    assert body['changed'] is True
+    assert body['guard_trip'] is True
+    assert body['apply_status'] == 'pending_approval'
+    assert body['source']['last_apply_status'] == 'pending_approval'
+
+    # The database already reflects the shrink...
+    status, nets = request('GET', '/api/networks')
+    assert len(nets['networks']) == 30
+    # ...but the live config still carries the old set (staged != live).
+    status, diff = request('GET', '/api/config/diff/all')
+    assert diff['summary']['modified'] >= 1
+
+
+def test_guard_not_fired_for_small_scope(http_api, monkeypatch):
+    request, *_ = http_api
+    # Below the default BIRD_SYNC_GUARD_MIN_PREVIOUS (100) the guard is silent.
+    sid = _create_synced_source(
+        request, monkeypatch, 'https://example.com/guard2.txt', '64512:301', 'as_is', 10)
+    _mock_fetch(monkeypatch, FakeResp(200, _gen_prefixes(2)))
+    status, body = request('POST', f'/api/sources/{sid}/sync')
+    assert status == 200
+    assert body['guard_trip'] is False
+    assert body['apply_status'] in ('ok', 'warning')
+
+
+def test_guard_not_fired_on_growth(http_api, monkeypatch):
+    request, *_ = http_api
+    sid = _create_synced_source(
+        request, monkeypatch, 'https://example.com/guard3.txt', '64512:302', 'as_is', 100)
+    _mock_fetch(monkeypatch, FakeResp(200, _gen_prefixes(200)))
+    status, body = request('POST', f'/api/sources/{sid}/sync')
+    assert status == 200
+    assert body['guard_trip'] is False
+    assert body['apply_status'] in ('ok', 'warning')
+
+
+def test_guard_disabled_by_env(http_api, monkeypatch):
+    request, *_ = http_api
+    monkeypatch.setenv('BIRD_SYNC_GUARD_RATIO', '0')
+    sid = _create_synced_source(
+        request, monkeypatch, 'https://example.com/guard4.txt', '64512:303', 'as_is', 120)
+    _mock_fetch(monkeypatch, FakeResp(200, _gen_prefixes(30)))
+    status, body = request('POST', f'/api/sources/{sid}/sync')
+    assert status == 200
+    assert body['guard_trip'] is False
+    assert body['apply_status'] in ('ok', 'warning')
+    status, nets = request('GET', '/api/networks')
+    assert len(nets['networks']) == 30
+
+
+def test_guard_blocks_autoapply_recreate(http_api, monkeypatch):
+    request, *_ = http_api
+    sid = _create_synced_source(
+        request, monkeypatch, 'https://example.com/guard5.txt', '64512:304', 'recreate', 120)
+    _mock_fetch(monkeypatch, FakeResp(200, _gen_prefixes(30)))
+    status, body = request('POST', f'/api/sources/{sid}/sync')
+    assert status == 200
+    assert body['guard_trip'] is True
+    assert body['apply_status'] == 'pending_approval'
+
+    # The community was recreated in the database with the shrunk list...
+    status, comms = request('GET', '/api/communities')
+    assert any(c['name'] == '64512:304' for c in comms['communities'])
+    status, nets = request('GET', '/api/networks')
+    assert len(nets['networks']) == 30
+    # ...while live still holds the pre-shrink configuration.
+    status, diff = request('GET', '/api/config/diff/all')
+    assert diff['summary']['modified'] >= 1
+
+
+def test_guard_worker_mode_defers_cycle(http_api, monkeypatch):
+    request, routes, *_ = http_api
+    from app.sync_worker import SyncWorker
+    sid = _create_synced_source(
+        request, monkeypatch, 'https://example.com/guard6.txt', '64512:305', 'as_is', 120)
+
+    # Make the source due, then let one worker cycle see the shrink.
+    from datetime import timedelta
+    from app.models import NetworkSource
+    from app.utils import local_now
+    session = routes.get_session()
+    try:
+        src = session.query(NetworkSource).filter(NetworkSource.id == sid).first()
+        src.last_checked_at = local_now() - timedelta(hours=2)
+        session.commit()
+    finally:
+        session.close()
+
+    _mock_fetch(monkeypatch, FakeResp(200, _gen_prefixes(30)))
+    SyncWorker(tick_seconds=15)._cycle()
+
+    # The guarded change stays unpublished and the provisional status stands.
+    session = routes.get_session()
+    try:
+        src = session.query(NetworkSource).filter(NetworkSource.id == sid).first()
+        assert src.last_apply_status == 'pending_approval'
+    finally:
+        session.close()
+    status, diff = request('GET', '/api/config/diff/all')
+    assert diff['summary']['modified'] >= 1
+
+
+def test_manual_apply_clears_pending_approval(http_api, monkeypatch):
+    request, *_ = http_api
+    sid = _create_synced_source(
+        request, monkeypatch, 'https://example.com/guard7.txt', '64512:306', 'as_is', 120)
+    _mock_fetch(monkeypatch, FakeResp(200, _gen_prefixes(30)))
+    status, body = request('POST', f'/api/sources/{sid}/sync')
+    assert body['apply_status'] == 'pending_approval'
+
+    # The operator reviews the diff and presses Apply — that is the approval.
+    status, body = request('POST', '/api/config/apply', {})
+    assert status == 200
+    assert body['status'] in ('success', 'success_with_warning')
+
+    status, body = request('GET', '/api/sources')
+    src = [s for s in body['sources'] if s['id'] == sid][0]
+    assert src['last_apply_status'] == 'ok'
+    assert src['last_apply_detail'] == 'Применено вручную'
+    status, diff = request('GET', '/api/config/diff/all')
+    assert diff['summary']['modified'] == 0
+
+
+def test_manual_apply_clears_skipped_dirty(http_api, monkeypatch):
+    request, *_ = http_api
+    # Dirty the staged config with a manual network, then sync a small source.
+    status, body = request('POST', '/api/communities', {
+        'name': '64512:399', 'values': '', 'description': '', 'enabled': True})
+    comm_id = body['community']['id']
+    status, body = request('POST', '/api/networks', {
+        'prefix': '192.0.2.0/24', 'community_ids': json.dumps([comm_id]), 'enabled': True})
+    assert status == 201
+
+    _mock_fetch(monkeypatch, FakeResp(200, _gen_prefixes(2)))
+    status, body = request('POST', '/api/sources', {
+        'url': 'https://example.com/dirty2.txt', 'community': '64512:398',
+        'mode': 'as_is', 'interval_seconds': 600})
+    sid = body['source']['id']
+    status, body = request('POST', f'/api/sources/{sid}/sync')
+    assert body['apply_status'] == 'skipped_dirty'
+
+    # A human apply publishes everything; the stale waiting status must clear.
+    status, body = request('POST', '/api/config/apply', {})
+    assert status == 200
+    status, body = request('GET', '/api/sources')
+    src = [s for s in body['sources'] if s['id'] == sid][0]
+    assert src['last_apply_status'] == 'ok'
+
+
+def test_destructive_drop_helper_rules():
+    import os
+    import app.source_sync as ss
+
+    big = {'parsed': 200, 'invalid': 0}
+    small = {'parsed': 30, 'invalid': 0}
+
+    # add mode never guards; a first sync (no previous counts) never guards.
+    assert ss._destructive_drop('add', big, small) is None
+    assert ss._destructive_drop('as_is', None, small) is None
+    assert ss._destructive_drop('as_is', big, None) is None
+    # Scopes below the min_previous default (100) never guard.
+    assert ss._destructive_drop(
+        'as_is', {'parsed': 50, 'invalid': 0}, {'parsed': 5, 'invalid': 0}) is None
+    # Destructive drops in as_is/recreate trip at the configured ratio.
+    assert ss._destructive_drop('as_is', big, small) == {
+        'previous': 200, 'new': 30, 'ratio': 0.5}
+    assert ss._destructive_drop('recreate', big, small) is not None
+    # Boundary: new == previous * ratio does not trip (strictly below).
+    assert ss._destructive_drop(
+        'as_is', {'parsed': 100, 'invalid': 0}, {'parsed': 50, 'invalid': 0}) is None
+    # Growth and stability do not trip.
+    assert ss._destructive_drop('as_is', big, {'parsed': 240, 'invalid': 0}) is None
+    assert ss._destructive_drop('as_is', big, dict(big)) is None
+    # Invalid tokens are excluded on both sides: the "file turned into
+    # garbage" attack (valid 100 -> 10) trips even though parsed stays high.
+    assert ss._destructive_drop(
+        'as_is', {'parsed': 200, 'invalid': 100}, {'parsed': 100, 'invalid': 90}) is not None
+    assert ss._destructive_drop(
+        'as_is', {'parsed': 200, 'invalid': 100}, {'parsed': 190, 'invalid': 100}) is None
+    # ratio 0 disables the guard; a garbage value falls back to the default.
+    old_ratio = os.environ.get('BIRD_SYNC_GUARD_RATIO')
+    try:
+        os.environ['BIRD_SYNC_GUARD_RATIO'] = '0'
+        assert ss._destructive_drop('as_is', big, small) is None
+        os.environ['BIRD_SYNC_GUARD_RATIO'] = 'garbage'
+        assert ss._destructive_drop('as_is', big, small) is not None
+    finally:
+        os.environ.pop('BIRD_SYNC_GUARD_RATIO', None)
+        if old_ratio is not None:
+            os.environ['BIRD_SYNC_GUARD_RATIO'] = old_ratio
+
+
+def _make_source_due(routes, sid):
+    from datetime import timedelta
+    from app.models import NetworkSource
+    from app.utils import local_now
+    session = routes.get_session()
+    try:
+        src = session.query(NetworkSource).filter(NetworkSource.id == sid).first()
+        src.last_checked_at = local_now() - timedelta(hours=2)
+        session.commit()
+    finally:
+        session.close()
+
+
+def test_guard_survives_304_worker_cycle(http_api, monkeypatch):
+    """A 304 zeroes last_counts; the guard must still use the live scope."""
+    request, routes, *_ = http_api
+    import app.source_sync as ss
+    sid = _create_synced_source(
+        request, monkeypatch, 'https://example.com/guard8.txt', '64512:307', 'as_is', 120)
+
+    _mock_fetch(monkeypatch, FakeResp(304, ''))
+    _make_source_due(routes, sid)
+    result = ss.sync_source(sid, apply_now=False, worker_mode=True)
+    assert result['status'] == 'unchanged'
+
+    # The stored last_counts is now zeroed, but the scope still holds 120.
+    session = routes.get_session()
+    try:
+        from app.models import NetworkSource
+        src = session.query(NetworkSource).filter(NetworkSource.id == sid).first()
+        assert json.loads(src.last_counts)['parsed'] == 0
+    finally:
+        session.close()
+
+    _mock_fetch(monkeypatch, FakeResp(200, _gen_prefixes(30)))
+    status, body = request('POST', f'/api/sources/{sid}/sync')
+    assert status == 200
+    assert body['guard_trip'] is True
+    assert body['apply_status'] == 'pending_approval'
+
+
+def test_guard_survives_fetch_error(http_api, monkeypatch):
+    """A fetch error zeroes last_counts; the guard must remain armed."""
+    request, routes, *_ = http_api
+    import app.source_sync as ss
+    sid = _create_synced_source(
+        request, monkeypatch, 'https://example.com/guard9.txt', '64512:308', 'as_is', 120)
+
+    _mock_fetch(monkeypatch, FakeResp(500, ''))
+    _make_source_due(routes, sid)
+    result = ss.sync_source(sid, apply_now=False, worker_mode=True)
+    assert result['error_code'] == 'source_http_error'
+
+    _mock_fetch(monkeypatch, FakeResp(200, _gen_prefixes(30)))
+    status, body = request('POST', f'/api/sources/{sid}/sync')
+    assert status == 200
+    assert body['guard_trip'] is True
+    assert body['apply_status'] == 'pending_approval'
+
+
+def test_noop_resync_keeps_pending_approval(http_api, monkeypatch):
+    """Re-syncing the same shrunken file must not clear the warning."""
+    request, *_ = http_api
+    sid = _create_synced_source(
+        request, monkeypatch, 'https://example.com/guard10.txt', '64512:309', 'as_is', 120)
+
+    _mock_fetch(monkeypatch, FakeResp(200, _gen_prefixes(30)))
+    status, body = request('POST', f'/api/sources/{sid}/sync')
+    assert body['apply_status'] == 'pending_approval'
+
+    # Same content again: no DB changes, but the Apply is still pending.
+    status, body = request('POST', f'/api/sources/{sid}/sync')
+    assert status == 200
+    assert body['changed'] is False
+    assert body['apply_status'] == 'pending_approval'
+    assert body['source']['last_apply_status'] == 'pending_approval'
+
+
+def test_guard_outranks_dirty_baseline(http_api, monkeypatch):
+    """A destructive warning is shown even when staged is already dirty."""
+    request, *_ = http_api
+    status, body = request('POST', '/api/communities', {
+        'name': '64512:311', 'values': '', 'description': '', 'enabled': True})
+    comm_id = body['community']['id']
+    status, body = request('POST', '/api/networks', {
+        'prefix': '192.0.2.0/24', 'community_ids': json.dumps([comm_id]), 'enabled': True})
+    assert status == 201
+
+    _mock_fetch(monkeypatch, FakeResp(200, _gen_prefixes(120)))
+    status, body = request('POST', '/api/sources', {
+        'url': 'https://example.com/guard11.txt', 'community': '64512:310',
+        'mode': 'as_is', 'interval_seconds': 600})
+    sid = body['source']['id']
+    status, body = request('POST', f'/api/sources/{sid}/sync')
+    assert body['apply_status'] == 'skipped_dirty'
+
+    _mock_fetch(monkeypatch, FakeResp(200, _gen_prefixes(30)))
+    status, body = request('POST', f'/api/sources/{sid}/sync')
+    assert status == 200
+    assert body['guard_trip'] is True
+    assert body['apply_status'] == 'pending_approval'

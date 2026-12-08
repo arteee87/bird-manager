@@ -154,6 +154,7 @@ ASN, которого нет среди community, даёт пустой фил�
 | PUT | `/api/communities/<community_id>` | изменить community |
 | DELETE | `/api/communities/<community_id>` | удалить community и все связанные сети |
 | GET | `/api/sources` | список онлайн-источников |
+| GET | `/api/sources/<source_id>/log` | sanitized лог последней попытки источника |
 | POST | `/api/sources` | создать онлайн-источник |
 | PUT | `/api/sources/<source_id>` | изменить онлайн-источник |
 | DELETE | `/api/sources/<source_id>` | удалить онлайн-источник |
@@ -504,7 +505,9 @@ Community без включённых сетей автоматически пе
 
 ### `POST /api/sources/<source_id>/sync`
 
-Ручная синхронизация «сейчас». Всегда выполняет полный GET. Возвращает `200` с `status: ok|error`, `changed`, `apply_status`, `counts`, `source`; операционные ошибки fetch/parse/apply возвращаются в теле с `code`, HTTP остаётся `200`. Конфликт с уже выполняющейся синхронизацией возвращает `409 source_sync_in_progress`.
+Ручная синхронизация «сейчас». Всегда выполняет полный GET. Возвращает `200` с `status: ok|error`, `changed`, `apply_status`, `guard_trip`, `counts`, `source`; операционные ошибки fetch/parse/apply возвращаются в теле с `code`, HTTP остаётся `200`. Конфликт с уже выполняющейся синхронизацией возвращает `409 source_sync_in_progress`.
+
+Destructive-sync guard: если `as_is`/`recreate` синхронизация уменьшает число префиксов в целевом community ниже `BIRD_SYNC_GUARD_RATIO` от прежнего значения (и прежний scope содержал не меньше `BIRD_SYNC_GUARD_MIN_PREVIOUS` префиксов), изменения остаются в staged, `guard_trip=true`, `last_apply_status=pending_approval`. Публикация выполняется только явным `POST /api/config/apply`; успешный ручной Apply снимает ожидание (`ok`, либо `warning` при `success_with_warning`). `BIRD_SYNC_GUARD_RATIO=0` отключает guard.
 
 ## BGP peers
 

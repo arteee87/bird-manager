@@ -3741,6 +3741,112 @@ def test_parse_and_map_surfaces_bare_addresses(parser):
     }]
 
 
+def _legacy_extract_cidrs(engine, text):
+    """Pre-fix extraction: full-tail slice per match (quadratic)."""
+    from app import parsing_engine as pe_module
+    found = []
+    for match in pe_module.CIDR_PATTERN.finditer(text):
+        start = match.start()
+        if start > 0 and text[start - 1] == '.':
+            continue
+        rest = text[match.end():]
+        if rest:
+            head = rest[0]
+            if head == '.':
+                trailing = len(rest) > 1 and rest[1].isdigit()
+            elif head in pe_module.TRAILING_PUNCTUATION:
+                trailing = False
+            elif head == '/':
+                trailing = True
+            else:
+                trailing = head.isalnum() or head == '_'
+        else:
+            trailing = False
+        if trailing:
+            continue
+        found.append(match.group(1))
+    return list(dict.fromkeys(found))
+
+
+@pytest.mark.parametrize('text,expected', [
+    ('10.0.0.0/24', ['10.0.0.0/24']),       # match at end of input
+    ('10.0.0.0/24.', ['10.0.0.0/24']),      # bare dot at end of input
+    ('10.0.0.0/24.5', []),                  # extra octet after the mask
+    ('10.0.0.0/24/8', []),                  # double mask
+    ('10.0.0.0/24,', ['10.0.0.0/24']),      # comma punctuation
+    ('{10.0.0.0/24}', ['10.0.0.0/24']),     # braces
+    ('"10.0.0.0/24"', ['10.0.0.0/24']),     # quotes
+    ('1.2.3.4.5/24', []),                   # fragment of a longer run
+    ('10.0.0.0/24п', []),                   # Cyrillic suffix: alnum garbage
+    ('10.0.0.0/24_', []),                   # underscore garbage
+    ('0.0.0.0/0', ['0.0.0.0/0']),
+    ('10.0.0.0/24\r\n', ['10.0.0.0/24']),
+])
+def test_extract_cidrs_trailing_boundaries(parser, text, expected):
+    assert parser.extract_cidrs(text) == expected
+
+
+def test_extract_cidrs_matches_legacy_tail_scan(parser):
+    import random
+
+    crafted = [
+        '10.0.0.0/24', '10.0.0.0/24\n', '10.0.0.0/24.', '10.0.0.0/24.5',
+        '10.0.0.0/24/8', '10.0.0.0/24,', '10.0.0.0/24;', '{10.0.0.0/24}',
+        '"10.0.0.0/24"', '1.2.3.4.5/24', 'x10.0.0.0/24', '10.0.0.0/24п',
+        '10.0.0.0/24_x', 'prefix: 192.168.0.0/16 and 172.16.0.0/12',
+        '0.0.0.0/0', '255.255.255.255/32', '10.0.0.0/24 10.0.1.0/24',
+        '<html>1.2.3.4/24</html>', '{"ip_prefix":"15.230.42.0/23"}',
+        '10.0.0.0/24\t', '10.0.0.0/24\r\n', '# 10.0.0.0/24\n',
+        '10.0.0.0/24..', '10.0.0.0/24..5', '10.0.0.0/249', 'a.b.c.d',
+        '', '\n', ' ',
+    ]
+    random.seed(42)
+    corpus = list(crafted)
+    for _ in range(500):
+        kind = random.randint(0, 5)
+        a, b, c = (random.randint(0, 255) for _ in range(3))
+        prefix = f'{a}.{b}.{c}.0/24'
+        if kind == 0:
+            corpus.append(prefix)
+        elif kind == 1:
+            corpus.append(prefix + '.')
+        elif kind == 2:
+            corpus.append(prefix + f'.{random.randint(0, 9)}')
+        elif kind == 3:
+            corpus.append(f'{a}.{b}.{random.randint(1, 254)}/24')  # host bits
+        elif kind == 4:
+            corpus.append('junk ' + prefix + random.choice(
+                [',', ';', ')', ']', '}', '"', '/', '.5', 'x', '_', '\t']))
+        else:
+            corpus.append(' '.join(random.choice(crafted) for _ in range(3)))
+
+    for text in corpus:
+        assert parser.extract_cidrs(text) == _legacy_extract_cidrs(parser, text), repr(text)
+
+    big = '\n'.join(corpus) + '\n'
+    assert parser.extract_cidrs(big) == _legacy_extract_cidrs(parser, big)
+
+
+def test_extract_cidrs_scales_without_quadratic_tail(parser):
+    lines = []
+    for i in range(200_000):
+        a = (i >> 16) & 0xFF
+        b = (i >> 8) & 0xFF
+        c = i & 0xFF
+        lines.append(f'{a}.{b}.{c}.0/24')
+    text = '\n'.join(lines) + '\n'
+
+    started = time.perf_counter()
+    result = parser.extract_cidrs(text)
+    elapsed = time.perf_counter() - started
+
+    assert len(result) == 200_000
+    # The legacy full-tail slice needed ~52 s on this corpus; linear
+    # extraction takes a couple of seconds. The generous bound keeps the
+    # test CI-friendly while failing loudly if the quadratic scan returns.
+    assert elapsed < 15.0
+
+
 def test_bulk_commit_canonicalizes_before_deduplicating(db_session):
     result = CRUDOperations.bulk_commit_networks(db_session, [
         {'prefix': '10.9.240.0/12', 'community_ids': [], 'enabled': True},

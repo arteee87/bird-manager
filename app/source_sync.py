@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 import re
 import time
 from datetime import timedelta
@@ -50,6 +51,15 @@ STAGE_PARSE = 'parse'
 STAGE_STORE = 'store'
 STAGE_APPLY = 'apply'
 MAX_ATTEMPT_LOG_CHARS = 32768
+
+#: Destructive-sync guard (audit finding A2): an as-is/recreate sync that
+#: shrinks the stored prefix count below this ratio of the previous
+#: successful sync waits for explicit operator approval instead of
+#: auto-applying. BIRD_SYNC_GUARD_RATIO=0 disables the guard.
+GUARD_DEFAULT_RATIO = 0.5
+#: The guard only applies to scopes that previously held at least this many
+#: valid prefixes, so small lists do not trip it on routine fluctuation.
+GUARD_DEFAULT_MIN_PREVIOUS = 100
 
 
 class SourceSyncError(Exception):
@@ -830,6 +840,89 @@ def _compute_change_delta(source, new_counts):
         return None
 
 
+def _guard_settings():
+    """Return ``(ratio, min_previous)`` for the destructive-sync guard.
+
+    Read from the environment on every call so an operator can tune or
+    disable the guard (``BIRD_SYNC_GUARD_RATIO=0``) without a code change.
+    Invalid values fall back to the defaults.
+    """
+    try:
+        ratio = float(os.environ.get('BIRD_SYNC_GUARD_RATIO', '') or GUARD_DEFAULT_RATIO)
+    except ValueError:
+        ratio = GUARD_DEFAULT_RATIO
+    try:
+        min_prev = int(os.environ.get('BIRD_SYNC_GUARD_MIN_PREVIOUS', '') or GUARD_DEFAULT_MIN_PREVIOUS)
+    except ValueError:
+        min_prev = GUARD_DEFAULT_MIN_PREVIOUS
+    return min(max(ratio, 0.0), 1.0), max(0, min_prev)
+
+
+def _valid_count_from_counts(counts):
+    """Number of prefixes a sync stores: parsed tokens minus invalid ones.
+
+    ``counts['parsed']`` includes unparseable/repairable tokens; the guard
+    must compare what would actually be stored, otherwise an upstream file
+    that turns into garbage (valid count drops, parsed count does not)
+    would slip through.
+    """
+    if not isinstance(counts, dict):
+        return None
+    try:
+        parsed = int(counts.get('parsed'))
+        invalid = int(counts.get('invalid') or 0)
+    except (TypeError, ValueError):
+        return None
+    return max(0, parsed - invalid)
+
+
+#: Apply statuses that mean "changes are staged but not live yet". An
+#: unchanged sync must not clear them: only a successful Apply may.
+WAITING_APPLY_STATUSES = ('skipped_dirty', 'pending_approval')
+
+
+def _apply_status_for_unchanged(source, counts, previous_status):
+    """Keep waiting statuses on a no-op sync; otherwise mark not_needed."""
+    status = str(previous_status or '')
+    if status in WAITING_APPLY_STATUSES:
+        counts['apply_status'] = status
+        return
+    source.last_apply_status = 'not_needed'
+    source.last_apply_detail = None
+    counts['apply_status'] = 'not_needed'
+
+
+def _destructive_drop(mode, previous_valid, new_counts):
+    """Detect a destructive sync result (audit finding A2).
+
+    ``previous_valid`` is the number of prefixes that were stored in the
+    target scope before this sync ran (an int), or a legacy counts dict.
+    Using the live scope instead of ``last_counts`` keeps the guard armed
+    after a 304 or a failed fetch zeroed the last-attempt counters.
+
+    Returns ``{'previous': int, 'new': int, 'ratio': float}`` when an
+    as-is/recreate sync shrank the stored prefix count below
+    ``ratio`` of the previous count, and only for scopes that previously
+    held at least ``min_previous`` valid prefixes. Returns ``None`` for
+    add-mode syncs, first syncs (no previous counts), disabled guard,
+    growth, and stable lists.
+    """
+    if mode not in (MODE_AS_IS, MODE_RECREATE):
+        return None
+    if isinstance(previous_valid, dict):
+        previous_valid = _valid_count_from_counts(previous_valid)
+    new_valid = _valid_count_from_counts(new_counts)
+    if previous_valid is None or new_valid is None:
+        return None
+    old_valid = int(previous_valid)
+    ratio, min_prev = _guard_settings()
+    if ratio <= 0 or old_valid < min_prev:
+        return None
+    if new_valid >= old_valid * ratio:
+        return None
+    return {'previous': old_valid, 'new': new_valid, 'ratio': ratio}
+
+
 def _maybe_set_previous_parsed(source, old_parsed, new_counts, already_set):
     """Set previous_parsed_count once per sync when a new parsed count is known."""
     if already_set:
@@ -962,6 +1055,38 @@ def _do_apply(user_id='source-sync'):
     return 'error', str(detail), result
 
 
+def finalize_manual_apply_statuses(session, apply_status='ok'):
+    """Clear wait-for-apply statuses after a human-initiated apply.
+
+    A successful manual Apply publishes everything staged, so sources that
+    were waiting for approval (``pending_approval``) or batching
+    (``skipped_dirty``) are no longer waiting; leaving the stale status
+    misleads the UI (audit finding A7). Only those two statuses are
+    touched — real errors are preserved. When the apply itself returned
+    ``success_with_warning`` the sources get ``warning`` instead of ``ok``
+    so the reload problem stays visible.
+    """
+    final_status = apply_status if apply_status in ('ok', 'warning') else 'ok'
+    try:
+        waiting = session.query(NetworkSource).filter(
+            NetworkSource.last_apply_status.in_(('pending_approval', 'skipped_dirty'))
+        ).all()
+        for src in waiting:
+            src.last_apply_status = final_status
+            src.last_apply_detail = 'Применено вручную'
+            src.last_stage = None
+            if final_status == 'ok':
+                src.last_error = None
+        session.commit()
+        return len(waiting)
+    except Exception:
+        try:
+            session.rollback()
+        except Exception:
+            pass
+        return 0
+
+
 def _target_exists(session, source):
     name = str(source.community_name or '').strip()
     if source.community_id:
@@ -985,6 +1110,7 @@ def sync_source(source_id, *, apply_now=True, worker_mode=False):
         'ok': False,
         'source_id': source_id,
         'changed': False,
+        'guard_trip': False,
         'needs_apply_retry': False,
         'apply_status': None,
         'status': 'error',
@@ -1167,16 +1293,15 @@ def sync_source(source_id, *, apply_now=True, worker_mode=False):
                     source.last_success_at = checked_at
                     source.last_error = None
                     source.last_stage = None
-                    source.last_apply_status = 'not_needed'
-                    source.last_apply_detail = None
                     source.last_duration_ms = duration_ms
-                    counts = _counts_dict(duration_ms=duration_ms, apply_status='not_needed')
+                    counts = _counts_dict(duration_ms=duration_ms)
+                    _apply_status_for_unchanged(source, counts, source.last_apply_status)
                     _set_source_counts(source, counts)
                     _set_attempt_log(source, attempt_log)
                     session.commit()
                     result['ok'] = True
                     result['status'] = 'unchanged'
-                    result['apply_status'] = 'not_needed'
+                    result['apply_status'] = counts['apply_status']
                     _log_sync('info', f'source={source.id} http=304 state=unchanged')
                     return result
             # 304 but target missing -> must do full GET, fall through by refetching
@@ -1275,15 +1400,14 @@ def sync_source(source_id, *, apply_now=True, worker_mode=False):
             source.last_success_at = checked_at
             source.last_error = None
             source.last_stage = None
-            source.last_apply_status = 'not_needed'
-            source.last_apply_detail = None
-            counts = _counts_dict(duration_ms=duration_ms, apply_status='not_needed')
+            counts = _counts_dict(duration_ms=duration_ms)
+            _apply_status_for_unchanged(source, counts, source.last_apply_status)
             _set_source_counts(source, counts)
             _set_attempt_log(source, attempt_log)
             session.commit()
             result['ok'] = True
             result['status'] = 'unchanged'
-            result['apply_status'] = 'not_needed'
+            result['apply_status'] = counts['apply_status']
             return result
 
         # Step 5: parse
@@ -1352,6 +1476,16 @@ def sync_source(source_id, *, apply_now=True, worker_mode=False):
                     # resolve_target_community already created; mark in counts later
                     pass
                 _networks_all, by_prefix = _load_networks_by_prefix(session)
+                # Blast radius before mutation: members of the current target
+                # community. This is the count the new list is compared with,
+                # independent of the (possibly zeroed) last-attempt counts.
+                old_scope_valid = None
+                if mode in (MODE_AS_IS, MODE_RECREATE) and not created and community is not None:
+                    _old_cid = int(community.id)
+                    old_scope_valid = sum(
+                        1 for net in by_prefix.values()
+                        if _old_cid in set(_as_community_ids(net.community_ids))
+                    )
                 if mode == MODE_RECREATE:
                     counts, community = apply_mode_recreate(session, source, community, prefixes, by_prefix)
                 elif mode == MODE_AS_IS:
@@ -1408,6 +1542,16 @@ def sync_source(source_id, *, apply_now=True, worker_mode=False):
             ))
             _alog(attempt_log, 'parse', 'ok', parsed=counts['parsed'], invalid=counts['invalid'], changed=changed)
 
+            # Destructive-result guard (audit finding A2): an as-is/recreate
+            # sync that shrinks the stored prefix count below the configured
+            # ratio waits for explicit operator approval instead of
+            # auto-applying. Only meaningful for changed syncs.
+            guard = _destructive_drop(mode, old_scope_valid, counts) if changed else None
+            if guard is not None:
+                result['guard_trip'] = True
+                _alog(attempt_log, 'guard', 'warning',
+                      previous=guard['previous'], new=guard['new'], ratio=guard['ratio'])
+
             # Step 8: regenerate staged
             regen = ctx._regenerate_staged(session)
             if regen is None:
@@ -1439,7 +1583,9 @@ def sync_source(source_id, *, apply_now=True, worker_mode=False):
             if apply_now:
                 do_apply_now = False
                 if changed and baseline_clean:
-                    do_apply_now = True
+                    # A destructive drop waits for explicit operator
+                    # approval instead of being auto-applied (audit A2).
+                    do_apply_now = guard is None
                 elif (not changed) and needs_heal:
                     do_apply_now = True
                 elif changed and not baseline_clean:
@@ -1447,7 +1593,16 @@ def sync_source(source_id, *, apply_now=True, worker_mode=False):
                 else:
                     do_apply_now = False
 
-                if changed and not baseline_clean:
+                if guard is not None and changed:
+                    # The destructive warning outranks the generic "dirty"
+                    # status: the operator must see why this Apply is risky.
+                    source.last_apply_status = 'pending_approval'
+                    source.last_apply_detail = (
+                        f'Список сократился: {guard["previous"]} → {guard["new"]} '
+                        f'(< {guard["ratio"]:.0%}); проверьте diff и подтвердите Apply'
+                    )
+                    counts['apply_status'] = 'pending_approval'
+                elif changed and not baseline_clean:
                     source.last_apply_status = 'skipped_dirty'
                     source.last_apply_detail = 'Есть неприменённые изменения; нажмите Apply'
                     counts['apply_status'] = 'skipped_dirty'
@@ -1471,30 +1626,36 @@ def sync_source(source_id, *, apply_now=True, worker_mode=False):
                               f'source={source.id} apply={apply_status} attempt=1 state={"done" if apply_status=="ok" else "apply_error"} total={counts["duration_ms"]/1000:.2f}s')
                 else:
                     # no changes, no heal needed
-                    source.last_apply_status = 'not_needed'
-                    source.last_apply_detail = None
-                    counts['apply_status'] = 'not_needed'
+                    _apply_status_for_unchanged(source, counts, prev_apply)
             else:
                 # worker mode, no apply: set provisional apply status
                 if changed:
-                    # Provisional; cycle applies and writes final status.
-                    source.last_apply_status = 'skipped_dirty'
-                    source.last_apply_detail = 'Ожидает применения цикла синхронизации'
-                    counts['apply_status'] = 'skipped_dirty'
+                    if guard is not None:
+                        # Provisional; the cycle must not auto-apply this
+                        # source — it waits for explicit approval (audit A2).
+                        source.last_apply_status = 'pending_approval'
+                        source.last_apply_detail = (
+                            f'Ожидает подтверждения: сокращение списка '
+                            f'{guard["previous"]} → {guard["new"]}'
+                        )
+                        counts['apply_status'] = 'pending_approval'
+                    else:
+                        # Provisional; cycle applies and writes final status.
+                        source.last_apply_status = 'skipped_dirty'
+                        source.last_apply_detail = 'Ожидает применения цикла синхронизации'
+                        counts['apply_status'] = 'skipped_dirty'
                 elif needs_heal:
                     # no DB changes but needs heal - flag for cycle
                     source.last_apply_status = prev_apply or 'error'
                     counts['apply_status'] = source.last_apply_status
                     result['needs_apply_retry'] = True
                 else:
-                    source.last_apply_status = 'not_needed'
-                    source.last_apply_detail = None
-                    counts['apply_status'] = 'not_needed'
+                    _apply_status_for_unchanged(source, counts, prev_apply)
             # Step 10: record status
             source.last_status = 'ok'
             source.last_error_kind = None
-            source.last_stage = None if source.last_apply_status in ('ok', 'not_needed', 'skipped_dirty', 'pending') else source.last_stage
-            if source.last_apply_status in ('ok', 'not_needed', 'skipped_dirty', 'pending'):
+            source.last_stage = None if source.last_apply_status in ('ok', 'not_needed', 'skipped_dirty', 'pending', 'pending_approval') else source.last_stage
+            if source.last_apply_status in ('ok', 'not_needed', 'skipped_dirty', 'pending', 'pending_approval'):
                 source.last_error = None
             source.last_success_at = checked_at
             if changed:
@@ -1520,6 +1681,8 @@ def sync_source(source_id, *, apply_now=True, worker_mode=False):
                     f'detached={counts["detached"]} deleted={counts["deleted"]} '
                     f'unchanged={counts["unchanged"]} apply={source.last_apply_status}'
                 )
+                if guard is not None:
+                    summary += f' guard={guard["previous"]}>{guard["new"]}'
                 _audit_sync(session, source, action='SYNC_SOURCE', summary=summary)
                 _log_sync('info', f'source={source.id} added={counts["added"]} attached={counts["attached"]} detached={counts["detached"]} deleted={counts["deleted"]} unchanged={counts["unchanged"]} state=stored')
             else:

@@ -251,6 +251,8 @@ Apply отправляет текущий `networks.conf`, сервер вали
 
 **Вкладка «Система»**: панель `Онлайн-источники` (`#panel-online-sources-status`) после `BGP-сессии`. Таблица: `ID, Link, ASN:COMM, Parsed, Change, Last sync, Status, Last message, Log`. `Change` — дельта `parsed` относительно `previous_parsed_count`. Кнопка `Log` открывает `#source-log-dialog` с sanitized логом последней попытки (`GET /api/sources/<id>/log`). Панель обновляется при раскрытии, при входе/refresh System tab и по ⟳.
 
+Ожидающие статусы (`pending_approval`, `skipped_dirty`) и `warning` показываются в колонке Status и в таблице источников независимо от `last_status` (`ok`/`unchanged`) и выделяются badge `badge-attention`. `pending_approval` означает, что guard остановил деструктивный синк: staged уже содержит новый список, публикация — только через ручной Apply.
+
 ## Вкладки и роутинг
 
 ```text

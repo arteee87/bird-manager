@@ -161,6 +161,21 @@ request body is read.
   `Referrer-Policy`, a strict `Content-Security-Policy` and
   `Cache-Control: no-store`. 5xx responses return a generic message; the
   traceback stays in the journal unless `BIRD_DEBUG_ERRORS=1`.
+
+Online source sync guard
+------------------------
+
+    BIRD_SYNC_GUARD_RATIO=0.5
+    BIRD_SYNC_GUARD_MIN_PREVIOUS=100
+
+- An `as_is`/`recreate` sync that shrinks the stored prefix count below
+  `BIRD_SYNC_GUARD_RATIO` of the previous count (for scopes that held at least
+  `BIRD_SYNC_GUARD_MIN_PREVIOUS` prefixes) is staged but not applied. The
+  source shows `pending_approval`; publishing requires an explicit Apply in the
+  UI. Set the ratio to `0` to disable the guard.
+- The guard baseline is the live prefix count of the target community before
+  the sync, so a 304 or a failed fetch does not disarm it.
+
 - The effective policy is printed at service start, so `journalctl -u
   bird-manager` always shows the current allowlist.
 
